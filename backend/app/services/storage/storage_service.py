@@ -183,6 +183,32 @@ class StorageService:
             logger.exception("GCS download failed -- object=%s bucket=%s", name, self._bucket.name)
             raise StorageServiceError(f"Download of `{name}` failed: {exc}") from exc
 
+    def upload_bytes(
+        self,
+        object_name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> str:
+        """Upload raw bytes unchanged. Idempotent: an existing object is left as-is.
+
+        Returns the ``gs://`` URI of the object.
+        """
+        name = self._normalise_destination_name(object_name)
+        try:
+            blob = self._bucket.blob(name)
+            blob.upload_from_string(
+                data,
+                content_type=content_type,
+                if_generation_match=0,
+                timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            if type(exc).__name__ == "PreconditionFailed":  # object already exists (content-addressed)
+                return f"gs://{self._bucket.name}/{name}"
+            logger.exception("GCS asset upload failed -- object=%s bucket=%s", name, self._bucket.name)
+            raise StorageServiceError(f"Upload of `{name}` failed: {exc}") from exc
+        return f"gs://{self._bucket.name}/{name}"
+
     def list_objects(self, prefix: str = "", max_results: int = 500) -> list[str]:
         """List object keys under ``prefix`` in the configured GCS bucket."""
         clean_prefix = self._normalise_destination_name(prefix) if prefix.strip() else ""

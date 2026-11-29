@@ -1,0 +1,236 @@
+{
+  "schema_version": "1.0",
+  "description": "Per-application configurable chunking, embedding, and taxonomy facet parameters for Enterprise RAG.",
+  "defaults": {
+    "chunking": {
+      "chunk_size": 1000,
+      "chunk_overlap": 200,
+      "prepend_taxonomy_header_for_embedding": false
+    },
+    "retrieval": {
+      "top_k": 5,
+      "min_score": 0.01,
+      "expand_linked_documents": true,
+      "two_stage_soft_fallback": true,
+      "include_wildcard_documents": true,
+      "wildcard_token": "*",
+      "facet_match_boost": 0.12
+    },
+    "auto_extraction": {
+      "detect_language_from_content": true,
+      "extract_facets_from_folder_path": true,
+      "extract_facets_from_document_headers": true
+    },
+    "facets": [
+      {
+        "key": "language",
+        "label": "Language",
+        "type": "keyword",
+        "indexed": true,
+        "required": false,
+        "default": "en",
+        "normalize": "lowercase",
+        "wildcard_enabled": true,
+        "allowed_values": ["en", "es", "de", "fr", "hi", "ja", "pt", "zh", "*"]
+      },
+      {
+        "key": "brand",
+        "label": "Brand",
+        "type": "keyword",
+        "indexed": true,
+        "required": false,
+        "default": "*",
+        "normalize": "lowercase",
+        "wildcard_enabled": true,
+        "path_segment_index": 0
+      },
+      {
+        "key": "series",
+        "label": "Series",
+        "type": "keyword",
+        "indexed": true,
+        "required": false,
+        "default": "*",
+        "normalize": "lowercase",
+        "wildcard_enabled": true,
+        "path_segment_index": 1
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "type": "keyword",
+        "indexed": true,
+        "required": false,
+        "default": "*",
+        "normalize": "lowercase",
+        "wildcard_enabled": true,
+        "path_segment_index": 2
+      },
+      {
+        "key": "technical_skills",
+        "label": "Technical Skills",
+        "type": "keyword_list",
+        "indexed": true,
+        "required": false,
+        "default": [],
+        "normalize": "lowercase",
+        "wildcard_enabled": false,
+        "match_mode": "any"
+      }
+    ]
+  },
+  "applications": {
+    "CPQ": {
+      "application_id": "CPQ",
+      "name": "Configure, Price, Quote",
+      "description": "Pricing rules, product catalogs, discounting matrices, and quote templates partitioned by language, brand, series, and model.",
+      "chunking": {
+        "chunk_size": 900,
+        "chunk_overlap": 150,
+        "prepend_taxonomy_header_for_embedding": false
+      },
+      "retrieval": {
+        "top_k": 5,
+        "min_score": 0.01,
+        "expand_linked_documents": true,
+        "two_stage_soft_fallback": true,
+        "include_wildcard_documents": true,
+        "wildcard_token": "*",
+        "facet_match_boost": 0.15
+      },
+      "facets": [
+        {
+          "key": "language",
+          "label": "Language",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "en",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "allowed_values": ["en", "es", "de", "fr", "hi", "ja", "pt", "zh", "*"]
+        },
+        {
+          "key": "brand",
+          "label": "Brand",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 0
+        },
+        {
+          "key": "series",
+          "label": "Product Series",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 1
+        },
+        {
+          "key": "model",
+          "label": "Product Model",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 2
+        },
+        {
+          "key": "technical_skills",
+          "label": "Technical Skills / Domain",
+          "type": "keyword_list",
+          "indexed": true,
+          "required": false,
+          "default": [],
+          "normalize": "lowercase",
+          "wildcard_enabled": false,
+          "match_mode": "any"
+        }
+      ]
+    },
+    "CustomerExperience": {
+      "application_id": "CustomerExperience",
+      "name": "Customer Experience & Technical Support",
+      "description": "Troubleshooting manuals, SLAs, field service playbooks, and onboarding guides partitioned by language, brand, series, model, and technical skills.",
+      "chunking": {
+        "chunk_size": 1000,
+        "chunk_overlap": 200,
+        "prepend_taxonomy_header_for_embedding": false
+      },
+      "retrieval": {
+        "top_k": 5,
+        "min_score": 0.01,
+        "expand_linked_documents": true,
+        "two_stage_soft_fallback": true,
+        "include_wildcard_documents": true,
+        "wildcard_token": "*",
+        "facet_match_boost": 0.15
+      },
+      "facets": [
+        {
+          "key": "language",
+          "label": "Language",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "en",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "allowed_values": ["en", "es", "de", "fr", "hi", "ja", "pt", "zh", "*"]
+        },
+        {
+          "key": "brand",
+          "label": "Brand",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 0
+        },
+        {
+          "key": "series",
+          "label": "Equipment Series",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 1
+        },
+        {
+          "key": "model",
+          "label": "Equipment Model",
+          "type": "keyword",
+          "indexed": true,
+          "required": false,
+          "default": "*",
+          "normalize": "lowercase",
+          "wildcard_enabled": true,
+          "path_segment_index": 2
+        },
+        {
+          "key": "technical_skills",
+          "label": "Required Technical Skills",
+          "type": "keyword_list",
+          "indexed": true,
+          "required": false,
+          "default": [],
+          "normalize": "lowercase",
+          "wildcard_enabled": false,
+          "match_mode": "any"
+        }
+      ]
+    }
+  }
+}

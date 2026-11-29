@@ -3,11 +3,6 @@ import React, { useState } from "react";
 const PROVIDERS = [
   { value: "filesystem", label: "Shared Folder / Filesystem (Local or Mounted Network Share)" },
   { value: "gcs", label: "Google Cloud Storage (GCS Bucket Folder Prefix)" },
-  { value: "data_lake", label: "EDH Data Lake (Medallion Zone Folder)" },
-  { value: "salesforce", label: "Salesforce Shared Paths (ContentVersion)" },
-  { value: "databricks", label: "Databricks Unity Catalog Volumes Folder" },
-  { value: "object_storage_hub", label: "Object Storage Hub (S3 / MinIO / GCS XML)" },
-  { value: "api_hub", label: "API-Driven Data Hub Folder" },
 ];
 
 const ZONES = ["raw", "curated", "gold", "landing", "quarantine"];

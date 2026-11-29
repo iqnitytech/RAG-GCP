@@ -195,6 +195,68 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("INGESTION_STATE_DB_PATH", "ingestion_state_db_path"),
     )
 
+    # Multi-tenancy
+    default_tenant_id: str = Field(
+        default="default",
+        validation_alias=AliasChoices("DEFAULT_TENANT_ID", "default_tenant_id"),
+    )
+    require_tenant_header: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("REQUIRE_TENANT_HEADER", "require_tenant_header"),
+    )
+    enforce_tenant_path_prefix: bool = Field(
+        default=False,  # when true, GCS/EDH shared paths must start with "<tenant_id>/"
+        validation_alias=AliasChoices("ENFORCE_TENANT_PATH_PREFIX", "enforce_tenant_path_prefix"),
+    )
+
+    # GCP-native vector store (Firestore vector search) and image asset storage
+    firestore_database: str = Field(
+        default="(default)",
+        validation_alias=AliasChoices("FIRESTORE_DATABASE", "firestore_database"),
+    )
+    firestore_collection: str = Field(
+        default="rag_chunks",
+        validation_alias=AliasChoices("FIRESTORE_COLLECTION", "firestore_collection"),
+    )
+    asset_store: str = Field(
+        default="local",  # "local" (dev) or "gcs" (Google Cloud Storage)
+        validation_alias=AliasChoices("ASSET_STORE", "asset_store"),
+    )
+    asset_local_dir: str = Field(
+        default="./.assets",
+        validation_alias=AliasChoices("ASSET_LOCAL_DIR", "asset_local_dir"),
+    )
+    asset_gcs_prefix: str = Field(
+        default="assets",
+        validation_alias=AliasChoices("ASSET_GCS_PREFIX", "asset_gcs_prefix"),
+    )
+
+    # Large-document safeguards
+    max_document_bytes: int = Field(
+        default=100 * 1024 * 1024,
+        ge=1024,
+        validation_alias=AliasChoices("MAX_DOCUMENT_BYTES", "max_document_bytes"),
+    )
+    max_chunks_per_document: int = Field(
+        default=20000,
+        ge=1,
+        validation_alias=AliasChoices("MAX_CHUNKS_PER_DOCUMENT", "max_chunks_per_document"),
+    )
+    embed_batch_size: int = Field(
+        default=64,
+        ge=1,
+        le=250,
+        validation_alias=AliasChoices("EMBED_BATCH_SIZE", "embed_batch_size"),
+    )
+    caption_embedded_images: bool = Field(
+        default=False,  # OCR/caption images found inside documents (needs OCR_PROVIDER=vertex)
+        validation_alias=AliasChoices("CAPTION_EMBEDDED_IMAGES", "caption_embedded_images"),
+    )
+    application_config_path: str = Field(
+        default=str(BACKEND_ROOT / "app" / "core" / "application_taxonomy_config.json"),
+        validation_alias=AliasChoices("APPLICATION_CONFIG_PATH", "application_config_path"),
+    )
+
     # Secret: shared API key for the X-API-Key header. Mandatory in production.
     api_key: SecretStr = Field(
         default=SecretStr(""),
@@ -207,146 +269,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("RATE_LIMIT_PER_MINUTE", "rate_limit_per_minute"),
     )
 
-    # Salesforce EDH Connector (optional; secret injected via Secret Manager in production)
-    sf_instance_url: str = Field(
-        default="",
-        validation_alias=AliasChoices("SF_INSTANCE_URL", "sf_instance_url"),
-    )
-    sf_client_id: str = Field(
-        default="",
-        validation_alias=AliasChoices("SF_CLIENT_ID", "sf_client_id"),
-    )
-    sf_client_secret: SecretStr = Field(
-        default=SecretStr(""),
-        validation_alias=AliasChoices("SF_CLIENT_SECRET", "sf_client_secret"),
-    )
-    sf_api_version: str = Field(
-        default="v60.0",
-        validation_alias=AliasChoices("SF_API_VERSION", "sf_api_version"),
-    )
-    sf_access_token: SecretStr = Field(
-        default=SecretStr(""),
-        validation_alias=AliasChoices("SF_ACCESS_TOKEN", "sf_access_token"),
-    )
-    sf_shared_paths: str = Field(
-        default="",
-        validation_alias=AliasChoices("SF_SHARED_PATHS", "sf_shared_paths"),
-    )
-
-    # Databricks EDH Connector (optional; secrets injected via Secret Manager in production)
-    databricks_host: str = Field(
-        default="",
-        validation_alias=AliasChoices("DATABRICKS_HOST", "databricks_host"),
-    )
-    databricks_token: SecretStr = Field(
-        default=SecretStr(""),
-        validation_alias=AliasChoices("DATABRICKS_TOKEN", "databricks_token"),
-    )
-    databricks_client_id: str = Field(
-        default="",
-        validation_alias=AliasChoices("DATABRICKS_CLIENT_ID", "databricks_client_id"),
-    )
-    databricks_client_secret: SecretStr = Field(
-        default=SecretStr(""),
-        validation_alias=AliasChoices("DATABRICKS_CLIENT_SECRET", "databricks_client_secret"),
-    )
-    databricks_warehouse_id: str = Field(
-        default="default",
-        validation_alias=AliasChoices("DATABRICKS_WAREHOUSE_ID", "databricks_warehouse_id"),
-    )
-    databricks_catalog: str = Field(
-        default="main",
-        validation_alias=AliasChoices("DATABRICKS_CATALOG", "databricks_catalog"),
-    )
-    databricks_schema: str = Field(
-        default="default",
-        validation_alias=AliasChoices("DATABRICKS_SCHEMA", "databricks_schema"),
-    )
-    databricks_test_table: str = Field(
-        default="rag_chunks",
-        validation_alias=AliasChoices("DATABRICKS_TEST_TABLE", "databricks_test_table"),
-    )
-
     model_config = SettingsConfigDict(
         env_file=resolve_env_file(),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
     )
-
-    @property
-    def SF_INSTANCE_URL(self) -> str:
-        return self.sf_instance_url
-
-    @property
-    def SF_CLIENT_ID(self) -> str:
-        return self.sf_client_id
-
-    @property
-    def SF_CLIENT_SECRET(self) -> SecretStr:
-        return self.sf_client_secret
-
-    @property
-    def SF_API_VERSION(self) -> str:
-        return self.sf_api_version
-
-    @property
-    def SF_ACCESS_TOKEN(self) -> SecretStr:
-        return self.sf_access_token
-
-    @property
-    def is_salesforce_configured(self) -> bool:
-        """Return True if real (non-placeholder) Salesforce credentials are configured."""
-        url = self.sf_instance_url.strip()
-        if not url or "your-org" in url.lower() or url.startswith("<"):
-            return False
-        token = self.sf_access_token.get_secret_value().strip()
-        if token and not token.lower().startswith("your-") and not token.startswith("<"):
-            return True
-        cid = self.sf_client_id.strip()
-        csec = self.sf_client_secret.get_secret_value().strip()
-        if (
-            cid
-            and csec
-            and not cid.lower().startswith("your-")
-            and not csec.lower().startswith("your-")
-            and not cid.startswith("<")
-            and not csec.startswith("<")
-        ):
-            return True
-        return False
-
-    @property
-    def DATABRICKS_HOST(self) -> str:
-        return self.databricks_host
-
-    @property
-    def DATABRICKS_TOKEN(self) -> SecretStr:
-        return self.databricks_token
-
-    @property
-    def DATABRICKS_CLIENT_ID(self) -> str:
-        return self.databricks_client_id
-
-    @property
-    def DATABRICKS_CLIENT_SECRET(self) -> SecretStr:
-        return self.databricks_client_secret
-
-    @property
-    def DATABRICKS_WAREHOUSE_ID(self) -> str:
-        return self.databricks_warehouse_id
-
-    @property
-    def DATABRICKS_CATALOG(self) -> str:
-        return self.databricks_catalog
-
-    @property
-    def DATABRICKS_SCHEMA(self) -> str:
-        return self.databricks_schema
-
-    @property
-    def DATABRICKS_TEST_TABLE(self) -> str:
-        return self.databricks_test_table
 
     @property
     def is_production(self) -> bool:

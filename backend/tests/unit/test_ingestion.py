@@ -15,7 +15,6 @@ from app.core.config import get_settings
 from app.core.security import reset_rate_limiter
 from app.dependencies import (
     get_ingestion_service_dependency,
-    get_salesforce_service_dependency,
     get_storage_service_dependency,
 )
 from app.main import app
@@ -244,39 +243,6 @@ class FakeStorage:
         return [k for k in self.files if k.startswith(prefix)][:max_results]
 
 
-class FakeSalesforce:
-    def __init__(self):
-        self.shared_files = {
-            "shared/policies/hr_policy.txt": b"Annual leave and remote work policy details. " * 20,
-            "shared/policies/security.md": b"# Security Standard\nZero trust architecture required. " * 15,
-            "shared/contracts/corrupt.docx": b"not-a-valid-zip",
-        }
-
-    async def query(self, sobject, *, fields=None, where=None, limit=None):
-        return [
-            {"Id": "001A", "Name": "Acme", "Description": "Acme builds rockets " * 10},
-            {"Id": "001B", "Name": "Beta", "Description": ""},
-        ]
-
-    async def list_shared_files(self, path_prefix="", *, zone=None, max_files=500):
-        from sdk.connectors.edh import DataZone, EdhObjectMetadata, EdhObjectRef
-
-        z = zone or DataZone.RAW
-        return [
-            EdhObjectMetadata(
-                ref=EdhObjectRef(namespace="rag-default", key=k, zone=z),
-                size_bytes=len(v),
-            )
-            for k, v in self.shared_files.items()
-            if k.startswith(path_prefix)
-        ][:max_files]
-
-    async def download_shared_file(self, key, *, zone=None):
-        if key not in self.shared_files:
-            raise RuntimeError("missing shared file")
-        return self.shared_files[key]
-
-
 @pytest.fixture
 def api(monkeypatch):
     settings = get_settings()
@@ -286,7 +252,6 @@ def api(monkeypatch):
     svc, store = make_service()
     app.dependency_overrides[get_ingestion_service_dependency] = lambda: svc
     app.dependency_overrides[get_storage_service_dependency] = lambda: FakeStorage()
-    app.dependency_overrides[get_salesforce_service_dependency] = lambda: FakeSalesforce()
     yield TestClient(app), store
     app.dependency_overrides.clear()
 
@@ -313,59 +278,12 @@ def test_gcs_job_indexes_and_isolates_failures(api):
     assert body["chunks_indexed"] == store.count() > 0
 
 
-def test_salesforce_job_indexes_records_with_text(api):
-    client, store = api
-    r = client.post(
-        "/ingestion/jobs",
-        json={"source_type": "salesforce", "sobject": "Account", "text_fields": ["Name", "Description"]},
-    )
-    body = wait_done(client, r.json()["job_id"])
-    assert body["documents_indexed"] == 2 and body["status"] == "completed"
-    sources = {p.payload["record_id"] for p in store._points.values()}
-    assert sources == {"001A", "001B"}
-
-
 def test_request_validation_and_unknown_job(api):
     client, _ = api
     assert client.post("/ingestion/jobs", json={"source_type": "gcs"}).status_code == 422
-    assert (
-        client.post("/ingestion/jobs", json={"source_type": "salesforce", "sobject": "Account"}).status_code
-        == 422
-    )
-    assert client.post("/ingestion/jobs", json={"source_type": "salesforce_path"}).status_code == 422
+    assert client.post("/ingestion/jobs", json={"source_type": "shared_path"}).status_code == 422
     r = client.get("/ingestion/jobs/nope")
     assert r.status_code == 404 and r.json()["detail"] == "Ingestion job not found"
-
-
-def test_salesforce_shared_paths_background_ingestion_and_file_tracking(api):
-    client, store = api
-
-    # Trigger background ingestion across two shared Salesforce paths (2 valid files + 1 corrupt file)
-    r = client.post(
-        "/ingestion/salesforce/shared-paths",
-        json={"shared_paths": ["shared/policies", "shared/contracts"], "zone": "raw"},
-    )
-    assert r.status_code == 202
-    job_id = r.json()["job_id"]
-
-    body = wait_done(client, job_id)
-    assert body["status"] == "completed"
-    assert body["source_type"] == "salesforce_path"
-    assert body["files_discovered"] == 3
-    assert body["files_processed"] == 3
-    assert body["files_succeeded"] == 2
-    assert body["files_failed"] == 1
-    assert body["documents_indexed"] == 2
-    assert set(body["processed_files"]) == {
-        "shared/policies/hr_policy.txt",
-        "shared/policies/security.md",
-    }
-    assert len(body["errors"]) == 1
-    assert body["chunks_indexed"] == store.count() > 0
-
-    # Verify GET /ingestion/jobs returns the job with file tracking counts
-    jobs_list = client.get("/ingestion/jobs").json()
-    assert any(j["job_id"] == job_id and j["files_processed"] == 3 for j in jobs_list)
 
 
 def test_generic_shared_paths_filesystem_and_gcs_background_ingestion(api, tmp_path, monkeypatch):

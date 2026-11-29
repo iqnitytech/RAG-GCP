@@ -1,10 +1,7 @@
 from app.core.config import Settings, get_settings
 from app.services.ingestion.factory import get_ingestion_service
 from app.services.ingestion.service import IngestionService
-from app.services.salesforce.salesforce_service import (
-    SalesforceService,
-    get_salesforce_service,
-)
+from app.services.rag.query_service import RagQueryService, get_rag_query_service
 from app.services.storage.storage_service import StorageService, get_storage_service
 
 
@@ -18,11 +15,11 @@ def get_storage_service_dependency() -> StorageService:
     return get_storage_service()
 
 
-def get_salesforce_service_dependency() -> SalesforceService:
-    """FastAPI dependency that resolves the Salesforce EDH connector service."""
-    return get_salesforce_service()
-
-
 def get_ingestion_service_dependency() -> IngestionService:
     """FastAPI dependency that resolves the document ingestion service."""
     return get_ingestion_service()
+
+
+def get_rag_query_service_dependency() -> RagQueryService:
+    """FastAPI dependency that resolves the Phase 2 RAG query service."""
+    return get_rag_query_service()

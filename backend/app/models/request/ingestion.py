@@ -1,8 +1,8 @@
-"""Request/response models for the multi-application ingestion and document-linking API."""
+"""Request/response models for the multi-tenant, multi-application ingestion and linking API."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -11,17 +11,20 @@ from app.services.ingestion.registry import DEFAULT_APPLICATION_ID, validate_app
 SharedFolderProvider = Literal[
     "filesystem",
     "gcs",
-    "data_lake",
-    "salesforce",
-    "databricks",
-    "object_storage_hub",
-    "api_hub",
-    "memory",
 ]
 
 
+def _merge_taxonomy_fields(obj: Any) -> dict[str, Any] | None:
+    out: dict[str, Any] = dict(getattr(obj, "taxonomy", None) or {})
+    for key in ("language", "brand", "series", "model", "technical_skills"):
+        val = getattr(obj, key, None)
+        if val not in (None, "", []):
+            out[key] = val
+    return out or None
+
+
 class ApplicationCreateRequest(BaseModel):
-    """Register or update an application tenant (e.g. ``CPQ``, ``CustomerExperience``)."""
+    """Register or update an application (e.g. ``CPQ``, ``CustomerExperience``, or a new application)."""
 
     application_id: str = Field(
         ...,
@@ -31,6 +34,18 @@ class ApplicationCreateRequest(BaseModel):
     )
     name: str = Field(default="", description="Display name for the Admin Portal")
     description: str = Field(default="", description="Optional description")
+    chunking: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional per-application chunking override (chunk_size, chunk_overlap, prepend_taxonomy_header_for_embedding)",
+    )
+    retrieval: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional per-application retrieval override (top_k, min_score, two_stage_soft_fallback, facet_match_boost)",
+    )
+    facets: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Optional per-application taxonomy facet definitions",
+    )
 
     @model_validator(mode="after")
     def _validate_app_id(self) -> "ApplicationCreateRequest":
@@ -38,7 +53,19 @@ class ApplicationCreateRequest(BaseModel):
         return self
 
 
+class ApplicationConfigUpdateRequest(BaseModel):
+    """Update chunking, retrieval, or taxonomy facets for an application."""
+
+    name: str | None = None
+    description: str | None = None
+    chunking: dict[str, Any] | None = None
+    retrieval: dict[str, Any] | None = None
+    auto_extraction: dict[str, Any] | None = None
+    facets: list[dict[str, Any]] | None = None
+
+
 class ApplicationInfoResponse(BaseModel):
+    tenant_id: str = "default"
     application_id: str
     name: str
     description: str
@@ -50,22 +77,16 @@ class IngestionJobRequest(BaseModel):
         default=DEFAULT_APPLICATION_ID,
         description="Application ID (e.g. CPQ, CustomerExperience)",
     )
-    source_type: Literal["gcs", "salesforce", "shared_path", "salesforce_path"]
+    source_type: Literal["gcs", "shared_path"]
 
     # gcs (explicit object list)
     object_names: list[str] = Field(default_factory=list, max_length=100)
-
-    # salesforce (SOQL records)
-    sobject: str | None = None
-    fields: list[str] | None = None
-    where: dict[str, str] | None = None
-    text_fields: list[str] | None = None
     limit: int = Field(default=200, ge=1, le=2000)
 
-    # shared_path / salesforce_path (any folder across filesystem, GCS, Salesforce, Databricks, Data Lake, S3, API Hub)
+    # shared_path
     provider: SharedFolderProvider = Field(
         default="filesystem",
-        description="Folder provider: filesystem | gcs | data_lake | salesforce | databricks | object_storage_hub | api_hub | memory",
+        description="Folder provider: filesystem | gcs",
     )
     shared_paths: list[str] = Field(
         default_factory=list,
@@ -74,7 +95,18 @@ class IngestionJobRequest(BaseModel):
     )
     zone: Literal["landing", "quarantine", "raw", "curated", "gold"] = Field(
         default="raw",
-        description="EDH zone when scanning an EDH provider folder",
+        description="Data zone tag for folder ingestion",
+    )
+
+    # Taxonomy facets (explicit or shortcut fields)
+    language: str | None = None
+    brand: str | None = None
+    series: str | None = None
+    model: str | None = None
+    technical_skills: list[str] | None = None
+    taxonomy: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional taxonomy facet values (language, brand, series, model, technical_skills, etc.)",
     )
 
     @model_validator(mode="after")
@@ -82,20 +114,14 @@ class IngestionJobRequest(BaseModel):
         self.application_id = validate_application_id(self.application_id)
         if self.source_type == "gcs" and not self.object_names:
             raise ValueError("object_names is required for source_type 'gcs'")
-        if self.source_type == "salesforce":
-            if not self.sobject:
-                raise ValueError("sobject is required for source_type 'salesforce'")
-            if not self.text_fields:
-                raise ValueError("text_fields is required for source_type 'salesforce'")
-        if self.source_type in {"shared_path", "salesforce_path"} and not self.shared_paths:
+        if self.source_type == "shared_path" and not self.shared_paths:
             raise ValueError(f"shared_paths is required for source_type {self.source_type!r}")
-        if self.source_type == "salesforce_path":
-            self.provider = "salesforce"
+        self.taxonomy = _merge_taxonomy_fields(self)
         return self
 
 
 class SharedPathIngestionRequest(BaseModel):
-    """Generic request payload for ``POST /ingestion/shared-paths`` (any folder provider)."""
+    """Generic request payload for ``POST /ingestion/shared-paths`` (filesystem or GCS)."""
 
     application_id: str = Field(
         default=DEFAULT_APPLICATION_ID,
@@ -103,7 +129,7 @@ class SharedPathIngestionRequest(BaseModel):
     )
     provider: SharedFolderProvider = Field(
         default="filesystem",
-        description="Folder provider: filesystem | gcs | data_lake | salesforce | databricks | object_storage_hub | api_hub | memory",
+        description="Folder provider: filesystem | gcs",
     )
     shared_paths: list[str] = Field(
         ...,
@@ -113,37 +139,23 @@ class SharedPathIngestionRequest(BaseModel):
     )
     zone: Literal["landing", "quarantine", "raw", "curated", "gold"] = Field(default="raw")
     limit: int = Field(default=200, ge=1, le=2000)
+    language: str | None = None
+    brand: str | None = None
+    series: str | None = None
+    model: str | None = None
+    technical_skills: list[str] | None = None
+    taxonomy: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _validate_app(self) -> "SharedPathIngestionRequest":
         self.application_id = validate_application_id(self.application_id)
-        return self
-
-
-class SalesforceSharedPathIngestionRequest(BaseModel):
-    """Request payload for ``POST /ingestion/salesforce/shared-paths``."""
-
-    application_id: str = Field(
-        default=DEFAULT_APPLICATION_ID,
-        description="Application ID (e.g. CPQ, CustomerExperience)",
-    )
-    shared_paths: list[str] = Field(
-        ...,
-        min_length=1,
-        max_length=100,
-        description="One or more shared Salesforce paths to scan and ingest in the background",
-    )
-    zone: Literal["landing", "quarantine", "raw", "curated", "gold"] = Field(default="raw")
-    limit: int = Field(default=200, ge=1, le=2000)
-
-    @model_validator(mode="after")
-    def _validate_app(self) -> "SalesforceSharedPathIngestionRequest":
-        self.application_id = validate_application_id(self.application_id)
+        self.taxonomy = _merge_taxonomy_fields(self)
         return self
 
 
 class IngestionJobResponse(BaseModel):
     job_id: str
+    tenant_id: str = "default"
     application_id: str
     source_type: str
     status: str
@@ -172,8 +184,23 @@ class CreateDocumentLinkRequest(BaseModel):
     created_by: str = Field(default="", description="Admin identifier who created the link")
 
 
+class UpdateDocumentTaxonomyRequest(BaseModel):
+    """Admin Portal request to update taxonomy facets on an indexed document without re-embedding."""
+
+    language: str | None = None
+    brand: str | None = None
+    series: str | None = None
+    model: str | None = None
+    technical_skills: list[str] | None = None
+    taxonomy: dict[str, Any] | None = None
+
+    def resolved_updates(self) -> dict[str, Any]:
+        return _merge_taxonomy_fields(self) or {}
+
+
 class DocumentLinkResponse(BaseModel):
     link_id: str
+    tenant_id: str = "default"
     application_id: str
     source_document_id: str
     target_document_id: str
@@ -184,6 +211,7 @@ class DocumentLinkResponse(BaseModel):
 
 class DocumentLinksOverviewResponse(BaseModel):
     document_id: str
+    tenant_id: str = "default"
     application_id: str
     outgoing: list[DocumentLinkResponse]
     incoming: list[DocumentLinkResponse]
@@ -192,6 +220,7 @@ class DocumentLinksOverviewResponse(BaseModel):
 
 class IndexedDocumentResponse(BaseModel):
     document_id: str
+    tenant_id: str = "default"
     application_id: str
     source: str
     filename: str
@@ -199,6 +228,10 @@ class IndexedDocumentResponse(BaseModel):
     chunk_count: int
     indexed_at: str
     linked_document_ids: list[str]
+    taxonomy: dict[str, Any] = Field(default_factory=dict)
+    image_count: int = 0
+    structured: bool = False
+    chunking_strategy: str = ""
 
 
 class IngestionWebhookEventRequest(BaseModel):
@@ -286,5 +319,3 @@ class PubSubPublishResponse(BaseModel):
     application_id: str
     provider: str
     paths: list[str]
-
-

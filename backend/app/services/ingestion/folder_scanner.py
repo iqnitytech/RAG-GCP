@@ -1,9 +1,8 @@
-"""Generic shared folder / path scanner across filesystem, GCS, and all EDH strategies.
+"""Shared folder / path scanner across filesystem and Google Cloud Storage (GCS).
 
-Allows background ingestion jobs to scan and ingest files from *any* shared folder:
+Allows background ingestion jobs to scan and ingest files from shared folders:
 - ``filesystem``: Local or mounted shared network folders under ``settings.shared_folders_root``
 - ``gcs``: Google Cloud Storage bucket folder prefixes
-- Any EDH strategy (``data_lake``, ``salesforce``, ``databricks``, ``object_storage_hub``, ``api_hub``, ``memory``)
 """
 
 from __future__ import annotations
@@ -13,12 +12,10 @@ from pathlib import Path
 from typing import Protocol
 
 from fastapi.concurrency import run_in_threadpool
-from sdk.connectors.edh import DataZone, EdhConfigError, EdhObjectRef
+from sdk.errors import BadRequestError
 
-from app.connectors.edh_connector import create_async_edh_connector
 from app.core.config import Settings, get_settings
 from app.services.ingestion.parsers import supported_extensions
-from app.services.salesforce.salesforce_service import SalesforceService
 from app.services.storage.storage_service import StorageService
 
 SUPPORTED_EXT_SET = frozenset(supported_extensions())
@@ -59,7 +56,7 @@ class FilesystemFolderScanner:
         try:
             target.relative_to(self._root)
         except ValueError as exc:
-            raise EdhConfigError(
+            raise BadRequestError(
                 f"Shared folder path escapes configured root: {rel_path!r}",
                 public_message="Invalid shared folder path",
             ) from exc
@@ -151,139 +148,20 @@ class GcsFolderScanner:
         return await run_in_threadpool(self._storage.download_bytes, item.file_key)
 
 
-class SalesforceFolderScanner:
-    """Scans shared Salesforce paths via SalesforceService."""
-
-    def __init__(self, salesforce: SalesforceService) -> None:
-        self._sf = salesforce
-
-    async def list_files(
-        self,
-        shared_paths: list[str],
-        *,
-        zone: str = "raw",
-        limit: int = 200,
-    ) -> list[DiscoveredFile]:
-        data_zone = DataZone(zone)
-        discovered: list[DiscoveredFile] = []
-        seen: set[str] = set()
-        for raw_prefix in shared_paths:
-            prefix = raw_prefix.strip().strip("/")
-            items = await self._sf.list_shared_files(
-                prefix,
-                zone=data_zone,
-                max_files=limit - len(discovered),
-            )
-            for meta in items:
-                key = meta.ref.key
-                if key in seen:
-                    continue
-                seen.add(key)
-                discovered.append(
-                    DiscoveredFile(
-                        provider="salesforce",
-                        shared_path=prefix,
-                        file_key=key,
-                        source_uri=f"shared_path://salesforce/{data_zone.value}/{key}",
-                        zone=data_zone.value,
-                    )
-                )
-                if len(discovered) >= limit:
-                    return discovered
-        return discovered
-
-    async def read_file(self, item: DiscoveredFile) -> bytes:
-        return await self._sf.download_shared_file(
-            item.file_key,
-            zone=DataZone(item.zone),
-        )
-
-
-class EdhStrategyFolderScanner:
-    """Scans shared folders across any SDK EDH strategy (data_lake, databricks, object_storage_hub, api_hub, memory)."""
-
-    def __init__(self, strategy: str, settings: Settings | None = None) -> None:
-        self._strategy = strategy.strip().lower()
-        self._settings = settings or get_settings()
-
-    async def list_files(
-        self,
-        shared_paths: list[str],
-        *,
-        zone: str = "raw",
-        limit: int = 200,
-    ) -> list[DiscoveredFile]:
-        data_zone = DataZone(zone)
-        connector = create_async_edh_connector(
-            self._settings,
-            strategy=self._strategy,
-            root_path=self._settings.shared_folders_root,
-        )
-        discovered: list[DiscoveredFile] = []
-        seen: set[str] = set()
-        async with connector as edh:
-            for raw_prefix in shared_paths:
-                prefix = raw_prefix.strip().strip("/")
-                token: str | None = None
-                while len(discovered) < limit:
-                    page_size = min(100, limit - len(discovered))
-                    page = await edh.list_objects(
-                        zone=data_zone,
-                        prefix=prefix,
-                        page_size=page_size,
-                        page_token=token,
-                    )
-                    for meta in page.items:
-                        key = meta.ref.key
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        discovered.append(
-                            DiscoveredFile(
-                                provider=self._strategy,
-                                shared_path=prefix,
-                                file_key=key,
-                                source_uri=f"shared_path://{self._strategy}/{data_zone.value}/{key}",
-                                zone=data_zone.value,
-                            )
-                        )
-                        if len(discovered) >= limit:
-                            break
-                    if not page.next_page_token:
-                        break
-                    token = page.next_page_token
-        return discovered
-
-    async def read_file(self, item: DiscoveredFile) -> bytes:
-        data_zone = DataZone(item.zone)
-        connector = create_async_edh_connector(
-            self._settings,
-            strategy=self._strategy,
-            root_path=self._settings.shared_folders_root,
-        )
-        async with connector as edh:
-            ref = EdhObjectRef(
-                namespace=edh.config.namespace,
-                key=item.file_key,
-                zone=data_zone,
-            )
-            return await edh.get_bytes(ref)
-
-
 def resolve_folder_scanner(
     provider: str,
     *,
     storage: StorageService,
-    salesforce: SalesforceService,
     settings: Settings | None = None,
 ) -> FolderScanner:
-    """Resolve a :class:`FolderScanner` for any folder provider."""
+    """Resolve a :class:`FolderScanner` for a folder provider (``filesystem`` or ``gcs``)."""
     resolved = settings or get_settings()
     norm = provider.strip().lower()
     if norm in {"filesystem", "local", "folder", "shared_folder"}:
         return FilesystemFolderScanner(resolved.shared_folders_root)
     if norm == "gcs":
         return GcsFolderScanner(storage)
-    if norm in {"salesforce", "sfdc", "salesforce_path"}:
-        return SalesforceFolderScanner(salesforce)
-    return EdhStrategyFolderScanner(norm, settings=resolved)
+    raise BadRequestError(
+        f"Unsupported folder provider: {provider!r}",
+        public_message="Unsupported folder provider. Use 'filesystem' or 'gcs'.",
+    )
