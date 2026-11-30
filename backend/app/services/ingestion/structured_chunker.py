@@ -32,6 +32,11 @@ from app.services.ingestion.structure import ParsedDocument, Section
 
 MIN_BODY_BUDGET = 200
 _PAGE_MARKER_RE = re.compile(r"(?:^\s*---\s*Page\s+(\d+)\s*---\s*$|\f)", re.IGNORECASE | re.MULTILINE)
+_FIGURE_TAG_RE = re.compile(r"\[Figure:\s*([^\]]+)\]")
+
+
+def _strip_figure_tags(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", _FIGURE_TAG_RE.sub("", text)).strip()
 
 
 @dataclass(frozen=True)
@@ -176,7 +181,7 @@ def _build_unstructured_chunks(
                 continue
             for child_idx, piece in enumerate(child_pieces, 1):
                 path = base_path or ((f"Page {page_no}", f"Parent {parent_index}") if page_no else (f"Parent {parent_index}",))
-                embed_pieces = [p for p in (contextual_header, " > ".join(path), piece) if p]
+                embed_pieces = [p for p in (contextual_header, " > ".join(path), _strip_figure_tags(piece)) if p]
                 yield Chunk(
                     text=piece,
                     embed_text="\n".join(embed_pieces),
@@ -223,7 +228,8 @@ def build_chunks(
         crumb = " > ".join(path)
         ent_tag = f"[Entity: {sec.entity_key}]" if sec.entity_key else ""
         ctx_header = " | ".join(p for p in (header_prefix, ent_tag, crumb if prepend_breadcrumb else "") if p)
-        pieces = [p for p in (ctx_header, text) if p]
+        embed_body = _strip_figure_tags(text) or text
+        pieces = [p for p in (ctx_header, embed_body) if p]
         return Chunk(
             text=text,
             embed_text="\n".join(pieces),
@@ -237,6 +243,18 @@ def build_chunks(
             contextual_header=ctx_header,
             layout_type=sec.layout_type or ("tabular" if doc.is_tabular_or_entity else "hierarchical_heading"),
         )
+
+    def _piece_images(piece: str, sec: Section, full_sec_text: str) -> list[int] | None:
+        if not sec.image_indexes or not doc.images:
+            return None
+        if not _FIGURE_TAG_RE.search(full_sec_text):
+            return None
+        tag_names = {m.strip().lower() for m in _FIGURE_TAG_RE.findall(piece)}
+        matched = [
+            idx for idx in sec.image_indexes
+            if 0 <= idx < len(doc.images) and doc.images[idx].name.lower() in tag_names
+        ]
+        return matched
 
     pending: tuple[Section, list[str], list[int]] | None = None
 
@@ -260,7 +278,7 @@ def build_chunks(
             else:
                 overlap = min(chunk_overlap, budget // 3)
                 for piece in chunk_text(text, chunk_size=budget, overlap=overlap):
-                    yield make_structured(piece, sec)
+                    yield make_structured(piece, sec, override_images=_piece_images(piece, sec, text))
             continue
 
         if not text:
@@ -276,7 +294,7 @@ def build_chunks(
             yield from flush()
             overlap = min(chunk_overlap, budget // 3)
             for piece in chunk_text(text, chunk_size=budget, overlap=overlap):
-                yield make_structured(piece, sec)
+                yield make_structured(piece, sec, override_images=_piece_images(piece, sec, text))
             continue
 
         same_path = pending is not None and pending[0].heading_path == sec.heading_path

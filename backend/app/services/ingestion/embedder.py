@@ -37,7 +37,11 @@ class HashEmbedder:
         for token in re.findall(r"\w+", text.lower()):
             h = int.from_bytes(hashlib.sha256(token.encode()).digest()[:8], "big")
             vec[h % self.dimensions] += 1.0 if (h >> 63) & 1 else -1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        sq_sum = sum(v * v for v in vec)
+        if sq_sum == 0.0 and self.dimensions > 0:
+            vec[0] = 1.0
+            sq_sum = 1.0
+        norm = math.sqrt(sq_sum) or 1.0
         return [v / norm for v in vec]
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:

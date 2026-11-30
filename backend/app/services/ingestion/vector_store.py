@@ -328,13 +328,16 @@ class GcpFirestoreVectorStore:
         writes = []
         for p in points:
             fields = {k: self._to_fs_val(v) for k, v in p.payload.items()}
+            safe_vec = list(p.vector)
+            if safe_vec and not any(x != 0.0 for x in safe_vec):
+                safe_vec[0] = 1.0
             fields["embedding"] = {
                 "mapValue": {
                     "fields": {
                         "__type__": {"stringValue": "__vector__"},
                         "value": {
                             "arrayValue": {
-                                "values": [{"doubleValue": float(x)} for x in p.vector]
+                                "values": [{"doubleValue": float(x)} for x in safe_vec]
                             }
                         },
                     }

@@ -271,10 +271,12 @@ def _parse_docx(data: bytes) -> ParsedDocument:
                         if target:
                             member = posixpath.normpath(posixpath.join("word", target))
                             if member in zf.namelist():
+                                img_base = posixpath.basename(member)
                                 images.append(
-                                    ImageAsset(posixpath.basename(member), _mime_for(member), zf.read(member))
+                                    ImageAsset(img_base, _mime_for(member), zf.read(member))
                                 )
                                 cur_images.append(len(images) - 1)
+                                lines.append(f"[Figure: {img_base}]")
             elif tag == "tbl":
                 tbl_rows: list[list[str]] = []
                 for tr in child.iter():
@@ -849,14 +851,22 @@ def _extract_pdf_page_text_with_markers(
     return combined_text, placed_idxs
 
 
-def _strip_pdf_image_markers(text: str) -> tuple[str, list[int]]:
-    """Extract ``[[__PDF_IMG_<idx>__]]`` markers from ``text`` and return ``(clean_text, image_indexes)``."""
+def _strip_pdf_image_markers(
+    text: str,
+    images: Sequence[ImageAsset] | None = None,
+) -> tuple[str, list[int]]:
+    """Extract ``[[__PDF_IMG_<idx>__]]`` markers from ``text`` and replace them with inline ``[Figure: <name>]`` anchors."""
     found: list[int] = []
-    for m in _PDF_IMG_TOKEN_RE.finditer(text):
+
+    def _replace(m: re.Match[str]) -> str:
         idx = int(m.group(1))
         if idx not in found:
             found.append(idx)
-    cleaned = _PDF_IMG_TOKEN_RE.sub("", text)
+        if images is not None and 0 <= idx < len(images):
+            return f"[Figure: {images[idx].name}]"
+        return ""
+
+    cleaned = _PDF_IMG_TOKEN_RE.sub(_replace, text)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned, found
 
@@ -968,7 +978,7 @@ def _parse_pdf(data: bytes, ocr: OcrProvider | None) -> ParsedDocument:
             unplaced = [i for i in idxs if i not in placed_idxs]
             cleaned_secs: list[Section] = []
             for s in secs:
-                clean_txt, sec_imgs = _strip_pdf_image_markers(s.text)
+                clean_txt, sec_imgs = _strip_pdf_image_markers(s.text, images)
                 s.text = clean_txt
                 s.image_indexes = sec_imgs + [i for i in unplaced if i not in sec_imgs]
                 if s.text or s.image_indexes:

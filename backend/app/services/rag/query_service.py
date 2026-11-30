@@ -35,6 +35,7 @@ from app.services.ingestion.service import IngestionService
 from app.services.ingestion.vector_store import VectorPoint
 from app.services.rag.prompts import (
     DEFAULT_NO_ANSWER_MESSAGE,
+    build_chunk_image_catalog,
     get_rag_prompt_template,
 )
 
@@ -128,7 +129,8 @@ class ExtractiveAnswerGenerator:
             return NO_ANSWER_MESSAGE
         parts: list[str] = []
         for c in chunks[:3]:
-            snippet = c.text.strip().replace("\n", " ")
+            clean_txt = re.sub(r"\[Figure:\s*[^\]]+\]", "", c.text).strip()
+            snippet = clean_txt.replace("\n", " ")
             if len(snippet) > 220:
                 snippet = snippet[:217].rstrip() + "..."
             prefix = f"({c.section}) " if c.section else ""
@@ -761,17 +763,49 @@ class RagQueryService:
                 else:
                     answer_text = ExtractiveAnswerGenerator().generate(clean_query, citations)
         grounded = answer_text.strip() != NO_ANSWER_MESSAGE
-        # Scope top-level answer images to those actually cited in the answer (or citation [1] + any linked docs)
-        # so images from lower-ranked unreferenced pages do not clutter the answer gallery.
+
+        # Synchronize 1-based /rag-image/<N> tags in answer_text with the returned images array
+        # so every inline step image and figure link resolves 1-to-1 to response.images[N - 1].
+        prompt_uris, prompt_lookup = build_chunk_image_catalog(citations[:3])
+        if grounded and prompt_uris:
+            def _repl_leftover_fig(m: re.Match[str]) -> str:
+                fname = m.group(1).strip()
+                num = prompt_lookup.get(fname.lower())
+                return f"![Figure {num}: {fname}](/rag-image/{num})" if num is not None else ""
+
+            answer_text = re.sub(r"\[Figure:\s*([^\]]+)\]", _repl_leftover_fig, answer_text)
+
         cited_indices = {
             int(m) for m in re.findall(r"\[(\d+)\]", answer_text) if m.isdigit()
         }
+        referenced_old_nums = [
+            int(m) for m in re.findall(r"/rag-image/(\d+)", answer_text) if m.isdigit()
+        ]
         scoped_images: list[str] = []
+        for old_n in referenced_old_nums:
+            if 1 <= old_n <= len(prompt_uris):
+                uri = prompt_uris[old_n - 1]
+                if uri not in scoped_images:
+                    scoped_images.append(uri)
         for cit in citations:
             if cit.citation_index == 1 or cit.is_linked_document or cit.citation_index in cited_indices:
                 for u in cit.image_uris:
                     if u not in scoped_images:
                         scoped_images.append(u)
+        final_images = scoped_images or all_images
+        if referenced_old_nums and prompt_uris and final_images:
+            uri_to_new_num = {u: idx + 1 for idx, u in enumerate(final_images)}
+
+            def _renumber_rag_img(m: re.Match[str]) -> str:
+                old_n = int(m.group(1))
+                if 1 <= old_n <= len(prompt_uris):
+                    new_n = uri_to_new_num.get(prompt_uris[old_n - 1])
+                    if new_n is not None:
+                        return f"/rag-image/{new_n}"
+                return m.group(0)
+
+            answer_text = re.sub(r"/rag-image/(\d+)", _renumber_rag_img, answer_text)
+
         return RagAnswer(
             tenant_id=clean_tenant,
             application_id=clean_app,
@@ -780,7 +814,7 @@ class RagQueryService:
             grounded=grounded,
             citations=citations,
             linked_documents_included=expanded_doc_ids,
-            images=scoped_images or all_images,
+            images=final_images,
             vector_db_collection=tenant_vec_collection,
         )
 
