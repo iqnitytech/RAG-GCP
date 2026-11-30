@@ -48,7 +48,10 @@ MEDIA_MIME = {
 }
 
 _MD_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_NUMBERED = re.compile(r"^(\d+(?:\.\d+){0,4})[.)]?\s+(\S.{2,90})$")
+_NUMBERED = re.compile(r"^(\d+(?:\.\d+){1,4})\s+(\S.{2,90})$")
+_CHAPTER_HEADING = re.compile(
+    r"^(\d{1,2})\s+([A-Z][A-Za-z0-9/&,\- ]{3,70})$"
+)
 
 
 def _mime_for(name: str) -> str:
@@ -66,15 +69,31 @@ def _heading_of(line: str, *, markdown: bool) -> tuple[int, str] | None:
         return len(m.group(1)), m.group(2).strip()
     if markdown:
         return None
+    # Multi-level numbered headings such as "1.1 Overview" or "3.2.1 Valve Setup" (never "1. Step..." or "2) Step...")
     n = _NUMBERED.match(s)
-    if n and not s.endswith((".", ",", ";")) and len(s.split()) <= 14:
+    if n and not s.endswith((".", ",", ";", ":")) and len(s.split()) <= 12:
         return n.group(1).count(".") + 1, s
+    # Top-level chapter headings without trailing page numbers (e.g. "6 Auto Guidance Setup", not TOC "7 Fields 122")
+    ch = _CHAPTER_HEADING.match(s)
+    if ch and not re.search(r"\b\d+\s*$", ch.group(2)) and len(s.split()) <= 9:
+        return 1, s
     letters = [c for c in s if c.isalpha()]
+    digits = [c for c in s if c.isdigit()]
+    words = s.split()
+    # Avoid treating short table cell codes (e.g. "TP-068A", "AGCO-3800120", "ECU-MAIN", "PRESS-SENS B15")
+    # as standalone top-level document headings when scanning PDFs or plain text.
+    is_explicit_section = bool(
+        re.match(
+            r"^(?:SECTION|CHAPTER|PART|APPENDIX|TABLE|FIG(?:URE)?|DIAGNOSTIC|MODULE|PROCEDURE)\b",
+            s,
+        )
+    )
     if (
-        3 <= len(s) <= 80
-        and len(letters) >= 3
+        6 <= len(s) <= 85
+        and len(letters) >= 4
         and sum(c.isupper() for c in letters) == len(letters)
-        and len(s.split()) <= 10
+        and (is_explicit_section or (len(words) >= 2 and len(digits) <= len(letters)))
+        and len(words) <= 12
         and not s.endswith((".", ",", ";", ":"))
     ):
         return 1, s
@@ -257,6 +276,7 @@ def _parse_docx(data: bytes) -> ParsedDocument:
                                 )
                                 cur_images.append(len(images) - 1)
             elif tag == "tbl":
+                tbl_rows: list[list[str]] = []
                 for tr in child.iter():
                     if _local(tr.tag) == "tr":
                         cells = [
@@ -265,9 +285,22 @@ def _parse_docx(data: bytes) -> ParsedDocument:
                             if _local(tc.tag) == "tc"
                         ]
                         if any(cells):
-                            lines.append(" | ".join(cells))
+                            tbl_rows.append(cells)
+                if tbl_rows:
+                    flush()
+                    base_title = " > ".join(t for _, t in stack) or "DOCX Table"
+                    tbl_header = tbl_rows[0] if len(tbl_rows) > 1 else [f"col{i + 1}" for i in range(len(tbl_rows[0]))]
+                    tbl_body = tbl_rows[1:] if len(tbl_rows) > 1 else tbl_rows
+                    sections.extend(_build_table_summary_and_entity_groups(base_title, tbl_header, tbl_body))
         flush()
-    return ParsedDocument(sections, images, structured=heading_count > 0, source_format="docx")
+    has_table = any(s.chunk_type in {"table_summary", "entity_group"} for s in sections)
+    return ParsedDocument(
+        sections,
+        images,
+        structured=heading_count > 0 or has_table,
+        source_format="docx",
+        is_tabular_or_entity=has_table,
+    )
 
 
 # ---------------------------------------------------------------- PPTX
@@ -306,17 +339,149 @@ def _parse_pptx(data: bytes) -> ParsedDocument:
 
 
 # ---------------------------------------------------------------- XLSX / CSV / JSON / XML / EML
+_ENTITY_KEY_CANDIDATES = (
+    "entity_id",
+    "sku",
+    "model",
+    "series",
+    "brand",
+    "product",
+    "category",
+    "account",
+    "customer",
+    "department",
+    "team",
+    "type",
+    "id",
+    "name",
+)
+
+
 def _row_text(header: list[str], row: list[str]) -> str:
     return " | ".join(f"{h.strip()}: {v.strip()}" for h, v in zip(header, row) if str(v).strip())
 
 
-def _batched_rows(title: str, header: list[str], rows: list[list[str]]) -> list[Section]:
-    out = []
-    for start in range(0, len(rows), ROW_BATCH):
-        batch = rows[start : start + ROW_BATCH]
-        text = "\n".join(t for t in (_row_text(header, r) for r in batch) if t)
-        if text:
-            out.append(Section((title, f"rows {start + 1}-{start + len(batch)}"), text))
+def _select_entity_column(header: list[str], rows: list[list[str]]) -> tuple[int, str] | None:
+    """Pick the best entity/grouping column for Entity-Centric / Grouped Chunking."""
+    if not header or not rows:
+        return None
+    norm_headers = [h.strip().lower() for h in header]
+    for cand in _ENTITY_KEY_CANDIDATES:
+        for idx, h in enumerate(norm_headers):
+            if h == cand or cand in h:
+                return idx, header[idx].strip() or f"col{idx + 1}"
+    # Fallback: first non-empty string column
+    return 0, header[0].strip() or "col1"
+
+
+def _build_table_summary_and_entity_groups(
+    title: str,
+    header: list[str],
+    rows: list[list[str]],
+) -> list[Section]:
+    """Build:
+    1. **Table-Level Summary Index Chunk** (schema, column names, row count, distinct entity values, sample records)
+    2. **Entity-Centric / Grouped Chunks** (rows grouped by primary entity key, or batched when an entity group exceeds ``ROW_BATCH``)
+    """
+    clean_cols = [h.strip() or f"col{i + 1}" for i, h in enumerate(header)]
+    ent_info = _select_entity_column(clean_cols, rows)
+    ent_idx = ent_info[0] if ent_info else 0
+    ent_col_name = ent_info[1] if ent_info else clean_cols[0]
+
+    # Group rows by entity value (preserving first-seen order)
+    groups: dict[str, list[list[str]]] = {}
+    for r in rows:
+        raw_val = r[ent_idx].strip() if ent_idx < len(r) and str(r[ent_idx]).strip() else "ungrouped"
+        groups.setdefault(raw_val, []).append(r)
+
+    distinct_entities = list(groups.keys())
+    sample_preview = "; ".join(
+        _row_text(clean_cols, r) for r in rows[: min(3, len(rows))] if _row_text(clean_cols, r)
+    )
+    summary_text = (
+        f"Table Summary for {title}: {len(rows)} total rows across {len(clean_cols)} columns "
+        f"({', '.join(clean_cols)}). Grouped by entity column '{ent_col_name}' with "
+        f"{len(distinct_entities)} distinct entities ({', '.join(distinct_entities[:15])}). "
+        f"Sample records: {sample_preview}"
+    ).strip()
+
+    out: list[Section] = [
+        Section(
+            heading_path=(title, "Table Summary"),
+            text=summary_text,
+            chunk_type="table_summary",
+            entity_key=ent_col_name,
+            table_columns=clean_cols,
+            row_count=len(rows),
+            layout_type="tabular",
+        )
+    ]
+
+    # If every row has a unique ID and there are many rows, group into entity batches so we don't emit 1000 1-row chunks;
+    # otherwise emit one chunk per entity group (split by ROW_BATCH if huge).
+    if len(groups) > 1 and len(groups) < len(rows):
+        for entity_val, entity_rows in groups.items():
+            for start in range(0, len(entity_rows), ROW_BATCH):
+                batch = entity_rows[start : start + ROW_BATCH]
+                body = "\n".join(t for t in (_row_text(clean_cols, r) for r in batch) if t)
+                if body:
+                    sub_label = (
+                        f"Entity {ent_col_name}={entity_val}"
+                        if len(entity_rows) <= ROW_BATCH
+                        else f"Entity {ent_col_name}={entity_val} (rows {start + 1}-{start + len(batch)})"
+                    )
+                    out.append(
+                        Section(
+                            heading_path=(title, sub_label),
+                            text=f"Entity Group [{ent_col_name}: {entity_val}]\n{body}",
+                            chunk_type="entity_group",
+                            entity_key=f"{ent_col_name}:{entity_val}",
+                            table_columns=clean_cols,
+                            row_count=len(batch),
+                            layout_type="tabular",
+                        )
+                    )
+    else:
+        # Either each row is a distinct entity (e.g. SKU catalog) or all share 1 value:
+        # If <= 10 rows, emit 1 entity-centric chunk per entity key so individual SKUs/models are directly addressable;
+        # for larger tables, batch by ROW_BATCH while listing the entity keys in the group header.
+        if len(rows) <= 10:
+            for entity_val, entity_rows in groups.items():
+                body = "\n".join(t for t in (_row_text(clean_cols, r) for r in entity_rows) if t)
+                if body:
+                    out.append(
+                        Section(
+                            heading_path=(title, f"Entity {ent_col_name}={entity_val}"),
+                            text=f"Entity [{ent_col_name}: {entity_val}]\n{body}",
+                            chunk_type="entity_group",
+                            entity_key=f"{ent_col_name}:{entity_val}",
+                            table_columns=clean_cols,
+                            row_count=len(entity_rows),
+                            layout_type="tabular",
+                        )
+                    )
+        else:
+            for start in range(0, len(rows), ROW_BATCH):
+                batch = rows[start : start + ROW_BATCH]
+                batch_entities = [
+                    r[ent_idx].strip()
+                    for r in batch
+                    if ent_idx < len(r) and str(r[ent_idx]).strip()
+                ]
+                text = "\n".join(t for t in (_row_text(clean_cols, r) for r in batch) if t)
+                if text:
+                    ent_span = f"{batch_entities[0]}..{batch_entities[-1]}" if batch_entities else f"rows {start + 1}-{start + len(batch)}"
+                    out.append(
+                        Section(
+                            heading_path=(title, f"Entity Group {ent_col_name} ({ent_span})"),
+                            text=text,
+                            chunk_type="entity_group",
+                            entity_key=f"{ent_col_name}:{ent_span}",
+                            table_columns=clean_cols,
+                            row_count=len(batch),
+                            layout_type="tabular",
+                        )
+                    )
     return out
 
 
@@ -357,7 +522,11 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
                     rows.append(cells)
             if rows:
                 header = rows[0] if len(rows) > 1 else [f"col{i + 1}" for i in range(len(rows[0]))]
-                sections.extend(_batched_rows(title, header, rows[1:] if len(rows) > 1 else rows))
+                sections.extend(
+                    _build_table_summary_and_entity_groups(
+                        title, header, rows[1:] if len(rows) > 1 else rows
+                    )
+                )
         images = [
             ImageAsset(posixpath.basename(n), _mime_for(n), zf.read(n))
             for n in names
@@ -365,7 +534,7 @@ def _parse_xlsx(data: bytes) -> ParsedDocument:
         ]
         if sections and images:
             sections[0].image_indexes = list(range(len(images)))
-    return ParsedDocument(sections, images, structured=True, source_format="xlsx")
+    return ParsedDocument(sections, images, structured=True, source_format="xlsx", is_tabular_or_entity=True)
 
 
 def _parse_csv(data: bytes, filename: str, delimiter: str | None) -> ParsedDocument:
@@ -380,8 +549,18 @@ def _parse_csv(data: bytes, filename: str, delimiter: str | None) -> ParsedDocum
     if not rows:
         return ParsedDocument([], source_format="csv")
     if len(rows) == 1:
-        return ParsedDocument([Section((filename,), " | ".join(rows[0]))], structured=True, source_format="csv")
-    return ParsedDocument(_batched_rows(filename, rows[0], rows[1:]), structured=True, source_format="csv")
+        return ParsedDocument(
+            [Section((filename,), " | ".join(rows[0]), chunk_type="table_summary", table_columns=rows[0], row_count=1, layout_type="tabular")],
+            structured=True,
+            source_format="csv",
+            is_tabular_or_entity=True,
+        )
+    return ParsedDocument(
+        _build_table_summary_and_entity_groups(filename, rows[0], rows[1:]),
+        structured=True,
+        source_format="csv",
+        is_tabular_or_entity=True,
+    )
 
 
 def _parse_json(data: bytes, filename: str) -> ParsedDocument:
@@ -391,31 +570,97 @@ def _parse_json(data: bytes, filename: str) -> ParsedDocument:
         raise UnsupportedDocumentError("Invalid JSON file") from exc
     sections: list[Section] = []
     if isinstance(doc, dict) and doc:
+        top_keys = [str(k) for k in doc.keys()]
+        sections.append(
+            Section(
+                (filename, "Table Summary"),
+                f"Structured JSON Object Summary for {filename}: {len(top_keys)} top-level entity keys ({', '.join(top_keys[:20])}).",
+                chunk_type="table_summary",
+                table_columns=top_keys[:20],
+                row_count=len(top_keys),
+                layout_type="tabular",
+            )
+        )
         for key, value in doc.items():
-            sections.append(Section((str(key),), json.dumps(value, indent=2, ensure_ascii=False)))
+            sections.append(
+                Section(
+                    (str(key),),
+                    json.dumps(value, indent=2, ensure_ascii=False),
+                    chunk_type="entity_group",
+                    entity_key=str(key),
+                    layout_type="tabular",
+                )
+            )
     elif isinstance(doc, list) and doc:
+        sample_keys: list[str] = []
+        if isinstance(doc[0], dict):
+            sample_keys = [str(k) for k in doc[0].keys()]
+        sections.append(
+            Section(
+                (filename, "Table Summary"),
+                f"Structured JSON Array Summary for {filename}: {len(doc)} entity records"
+                + (f" with fields ({', '.join(sample_keys)})" if sample_keys else "")
+                + ".",
+                chunk_type="table_summary",
+                table_columns=sample_keys,
+                row_count=len(doc),
+                layout_type="tabular",
+            )
+        )
         for start in range(0, len(doc), 20):
             batch = doc[start : start + 20]
             sections.append(
-                Section((filename, f"items {start + 1}-{start + len(batch)}"), json.dumps(batch, indent=2, ensure_ascii=False))
+                Section(
+                    (filename, f"items {start + 1}-{start + len(batch)}"),
+                    json.dumps(batch, indent=2, ensure_ascii=False),
+                    chunk_type="entity_group",
+                    entity_key=f"items:{start + 1}-{start + len(batch)}",
+                    table_columns=sample_keys,
+                    row_count=len(batch),
+                    layout_type="tabular",
+                )
             )
     else:
-        sections.append(Section((), json.dumps(doc, ensure_ascii=False)))
-    return ParsedDocument(sections, structured=len(sections) > 1, source_format="json")
+        sections.append(Section((), json.dumps(doc, ensure_ascii=False), chunk_type="entity_group"))
+    return ParsedDocument(sections, structured=len(sections) > 1, source_format="json", is_tabular_or_entity=True)
 
 
 def _parse_jsonl(data: bytes, filename: str) -> ParsedDocument:
     lines = [ln for ln in _decode(data).splitlines() if ln.strip()]
+    parsed_objs = []
     for ln in lines:
         try:
-            json.loads(ln)
+            parsed_objs.append(json.loads(ln))
         except ValueError as exc:
             raise UnsupportedDocumentError("Invalid JSONL file") from exc
-    sections = [
-        Section((filename, f"lines {s + 1}-{min(s + 20, len(lines))}"), "\n".join(lines[s : s + 20]))
+    sample_keys = [str(k) for k in parsed_objs[0].keys()] if parsed_objs and isinstance(parsed_objs[0], dict) else []
+    sections: list[Section] = []
+    if lines:
+        sections.append(
+            Section(
+                (filename, "Table Summary"),
+                f"Structured JSONL Summary for {filename}: {len(lines)} entity records"
+                + (f" with fields ({', '.join(sample_keys)})" if sample_keys else "")
+                + ".",
+                chunk_type="table_summary",
+                table_columns=sample_keys,
+                row_count=len(lines),
+                layout_type="tabular",
+            )
+        )
+    sections.extend(
+        Section(
+            (filename, f"lines {s + 1}-{min(s + 20, len(lines))}"),
+            "\n".join(lines[s : s + 20]),
+            chunk_type="entity_group",
+            entity_key=f"lines:{s + 1}-{min(s + 20, len(lines))}",
+            table_columns=sample_keys,
+            row_count=min(20, len(lines) - s),
+            layout_type="tabular",
+        )
         for s in range(0, len(lines), 20)
-    ]
-    return ParsedDocument(sections, structured=len(sections) > 1, source_format="jsonl")
+    )
+    return ParsedDocument(sections, structured=len(sections) > 1, source_format="jsonl", is_tabular_or_entity=True)
 
 
 def _parse_xml(data: bytes) -> ParsedDocument:
@@ -424,15 +669,37 @@ def _parse_xml(data: bytes) -> ParsedDocument:
     except ET.ParseError as exc:
         raise UnsupportedDocumentError("Invalid XML file") from exc
     children = list(root)
-    sections = []
-    for child in children:
+    sections: list[Section] = []
+    child_tags = [_local(c.tag) for c in children]
+    if len(children) > 1:
+        sections.append(
+            Section(
+                (_local(root.tag), "Table Summary"),
+                f"XML Entity Summary for root <{_local(root.tag)}>: {len(children)} child entities ({', '.join(dict.fromkeys(child_tags))}).",
+                chunk_type="table_summary",
+                table_columns=list(dict.fromkeys(child_tags)),
+                row_count=len(children),
+                layout_type="tabular",
+            )
+        )
+    for idx, child in enumerate(children, 1):
         text = "\n".join(t.strip() for t in child.itertext() if t.strip())
         if text:
-            sections.append(Section((_local(child.tag),), text))
+            tag_name = _local(child.tag)
+            ent_id = child.get("id") or child.get("name") or f"{tag_name}_{idx}"
+            sections.append(
+                Section(
+                    (tag_name, str(ent_id)),
+                    text,
+                    chunk_type="entity_group",
+                    entity_key=f"{tag_name}:{ent_id}",
+                    layout_type="tabular",
+                )
+            )
     if not sections:
         text = "\n".join(t.strip() for t in root.itertext() if t.strip())
-        sections = [Section((_local(root.tag),), text)] if text else []
-    return ParsedDocument(sections, structured=len(sections) > 1, source_format="xml")
+        sections = [Section((_local(root.tag),), text, chunk_type="entity_group")] if text else []
+    return ParsedDocument(sections, structured=len(sections) > 1, source_format="xml", is_tabular_or_entity=True)
 
 
 def _parse_eml(data: bytes) -> ParsedDocument:
@@ -453,21 +720,188 @@ def _parse_eml(data: bytes) -> ParsedDocument:
 
 
 # ---------------------------------------------------------------- PDF
+_PDF_IMG_TOKEN_RE = re.compile(r"\[\[__PDF_IMG_(\d+)__\]\]")
+
+
+def _extract_pdf_page_image_y_positions(page: Any, reader: Any) -> dict[str, list[float]]:
+    """Return a map of PDF XObject name (e.g. ``'img126'``) -> list of vertical ``y`` coordinates on ``page``."""
+    from pypdf.generic import ContentStream  # type: ignore[import-not-found]
+
+    positions: dict[str, list[float]] = {}
+    try:
+        contents = page.get_contents()
+        if contents is None:
+            return positions
+        cs = ContentStream(contents, reader)
+        last_cm_y: float | None = None
+        for operands, op in cs.operations:
+            if op == b"cm" and len(operands) == 6:
+                try:
+                    last_cm_y = float(operands[5])
+                except (TypeError, ValueError):
+                    pass
+            elif op == b"Do" and operands:
+                xname = str(operands[0]).lstrip("/")
+                if last_cm_y is not None:
+                    positions.setdefault(xname, []).append(last_cm_y)
+    except Exception:
+        logger.debug("Failed to parse PDF content stream image coordinates", exc_info=True)
+    return positions
+
+
+def _extract_pdf_page_text_with_markers(
+    page: Any,
+    reader: Any,
+    page_img_global_idxs: list[tuple[str, int]],
+) -> tuple[str, set[int]]:
+    """Extract PDF page text with inline ``[[__PDF_IMG_<global_idx>__]]`` markers placed at their exact vertical Y position,
+    and automatically promote larger-font title lines to Markdown ``## `` / ``### `` / ``#### `` sub-headings so section
+    boundaries cleanly separate text and images across multi-section PDF pages.
+    """
+    xobj_y_map = _extract_pdf_page_image_y_positions(page, reader) if page_img_global_idxs else {}
+    positioned_imgs: list[tuple[float, int]] = []
+    used_counts: dict[str, int] = {}
+    for raw_name, g_idx in page_img_global_idxs:
+        base_xname = raw_name.rsplit(".", 1)[0].lstrip("/")
+        y_list = xobj_y_map.get(base_xname) or xobj_y_map.get(raw_name.lstrip("/")) or []
+        occ = used_counts.get(base_xname, 0)
+        if occ < len(y_list):
+            positioned_imgs.append((y_list[occ], g_idx))
+            used_counts[base_xname] = occ + 1
+        elif y_list:
+            positioned_imgs.append((y_list[-1], g_idx))
+
+    line_fragments: list[tuple[float, float, str]] = []
+    try:
+        def _visitor(text: str, cm: Any, tm: Any, font_dict: Any, font_size: float) -> None:
+            if text and text.strip():
+                try:
+                    y_val = float(tm[5])
+                except (TypeError, ValueError, IndexError):
+                    y_val = 0.0
+                line_fragments.append((y_val, float(font_size or 0.0), text))
+
+        page.extract_text(visitor_text=_visitor)
+    except Exception:
+        return page.extract_text() or "", set()
+
+    if not line_fragments:
+        return page.extract_text() or "", set()
+
+    # Group text fragments by rounded Y coordinate (in PDF top-to-bottom reading order)
+    grouped_lines: list[tuple[float, float, str]] = []
+    cur_y: float | None = None
+    cur_max_fs: float = 0.0
+    cur_parts: list[str] = []
+    for y_val, fs_val, frag in line_fragments:
+        if cur_y is None or abs(y_val - cur_y) <= 2.5:
+            if cur_y is None:
+                cur_y = y_val
+            cur_max_fs = max(cur_max_fs, fs_val)
+            cur_parts.append(frag.strip())
+        else:
+            line_str = re.sub(r"\s+", " ", " ".join(cur_parts)).strip()
+            if line_str:
+                grouped_lines.append((cur_y, cur_max_fs, line_str))
+            cur_y = y_val
+            cur_max_fs = fs_val
+            cur_parts = [frag.strip()]
+    if cur_y is not None and cur_parts:
+        line_str = re.sub(r"\s+", " ", " ".join(cur_parts)).strip()
+        if line_str:
+            grouped_lines.append((cur_y, cur_max_fs, line_str))
+
+    # Determine dominant body font size on the page so larger title lines (e.g. 22.7pt / 18.7pt / 17.3pt vs 14.7pt body)
+    # are promoted to "##" / "###" / "####" section breaks
+    fs_samples = sorted(fs for _, fs, txt in grouped_lines if len(txt) >= 15 and fs > 0)
+    body_fs = fs_samples[len(fs_samples) // 2] if fs_samples else 14.7
+
+    has_large_heading = False
+    events: list[tuple[float, int, str]] = []  # (y_coord, sort_priority, line_text)
+    for y_val, fs_val, l_txt in grouped_lines:
+        out_line = l_txt
+        if (
+            body_fs > 0
+            and fs_val >= body_fs + 1.8
+            and 4 <= len(l_txt) <= 85
+            and not l_txt.endswith((".", ",", ";", ":"))
+            and not _heading_of(l_txt, markdown=False)
+        ):
+            has_large_heading = True
+            if fs_val >= body_fs + 5.5:
+                out_line = f"## {l_txt}"
+            elif fs_val >= body_fs + 2.8:
+                out_line = f"### {l_txt}"
+            else:
+                out_line = f"#### {l_txt}"
+        events.append((y_val, 0, out_line))
+
+    if not positioned_imgs and not has_large_heading:
+        return page.extract_text() or "", set()
+
+    placed_idxs: set[int] = set()
+    for img_y, g_idx in positioned_imgs:
+        events.append((img_y, 1, f"[[__PDF_IMG_{g_idx}__]]"))
+        placed_idxs.add(g_idx)
+
+    events.sort(key=lambda item: (-item[0], item[1]))
+    combined_text = "\n".join(item[2] for item in events)
+    return combined_text, placed_idxs
+
+
+def _strip_pdf_image_markers(text: str) -> tuple[str, list[int]]:
+    """Extract ``[[__PDF_IMG_<idx>__]]`` markers from ``text`` and return ``(clean_text, image_indexes)``."""
+    found: list[int] = []
+    for m in _PDF_IMG_TOKEN_RE.finditer(text):
+        idx = int(m.group(1))
+        if idx not in found:
+            found.append(idx)
+    cleaned = _PDF_IMG_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, found
+
+
 def _parse_pdf(data: bytes, ocr: OcrProvider | None) -> ParsedDocument:
     pages: list[str] = []
     page_images: list[list[ImageAsset]] = []
+    raw_pdf_pages: list[Any] = []
+    pdf_reader: Any = None
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]
 
-        reader = PdfReader(io.BytesIO(data))
-        for page in reader.pages:
+        pdf_reader = PdfReader(io.BytesIO(data))
+        for page in pdf_reader.pages:
+            raw_pdf_pages.append(page)
             pages.append(page.extract_text() or "")
             imgs: list[ImageAsset] = []
             try:
+                # Identify XObject names referenced strictly as /SMask (alpha masks) so they are not indexed as visible images
+                smask_xnames: set[str] = set()
+                try:
+                    res = page.get("/Resources")
+                    if res and "/XObject" in res:
+                        xobj_dict = res["/XObject"].get_object()
+                        xobj_id_to_name = {
+                             getattr(v, "indirect_reference", v): str(k).lstrip("/")
+                            for k, v in xobj_dict.items()
+                        }
+                        for _, v in xobj_dict.items():
+                            obj = v.get_object()
+                            sm_ref = obj.get("/SMask")
+                            if sm_ref is not None and sm_ref in xobj_id_to_name:
+                                smask_xnames.add(xobj_id_to_name[sm_ref])
+                except Exception:
+                    pass
                 for im in page.images:
-                    imgs.append(ImageAsset(getattr(im, "name", "image"), _mime_for(getattr(im, "name", "")), im.data))
+                    im_name = getattr(im, "name", "image")
+                    im_data = im.data
+                    base_xname = im_name.rsplit(".", 1)[0].lstrip("/")
+                    # Skip 1-bit grayscale alpha masks (soft masks paired with RGB icons)
+                    if base_xname in smask_xnames or (im_name.lower().endswith(".png") and len(im_data) < 400):
+                        continue
+                    imgs.append(ImageAsset(im_name, _mime_for(im_name), im_data))
             except Exception:  # image extraction is best-effort; never fail the document
-                logger.debug("PDF image extraction failed on a page", exc_info=True)
+                logger.warning("PDF image extraction failed on a page", exc_info=True)
             page_images.append(imgs)
     except ImportError:
         if ocr is None:
@@ -483,28 +917,91 @@ def _parse_pdf(data: bytes, ocr: OcrProvider | None) -> ParsedDocument:
 
     images: list[ImageAsset] = []
     per_page: list[tuple[list[Section], int, list[int]]] = []
-    stack: list[tuple[int, str]] = []
     heading_total = 0
+    from app.services.ingestion.schematic_svg import build_schematic_image_asset
+
     for pno, text in enumerate(pages, 1):
         text = normalise_whitespace(text)
-        idxs = []
+        idxs: list[int] = []
+        page_named_idxs: list[tuple[str, int]] = []
         for im in page_images[pno - 1]:
             images.append(im)
-            idxs.append(len(images) - 1)
-        secs, n = split_text_into_sections(text, min_headings=1, page=pno, stack=stack) if text else ([], 0)
-        heading_total += n
+            g_idx = len(images) - 1
+            idxs.append(g_idx)
+            page_named_idxs.append((im.name, g_idx))
+        # If the PDF page draws a circuit/hydraulic schematic with native PDF vector paths (no raster bitmap),
+        # synthesize an exact SVG diagram asset so the figure is preserved and displayed in retrieval.
+        if not idxs and text:
+            svg_asset = build_schematic_image_asset(text, page=pno)
+            if svg_asset is not None:
+                images.append(svg_asset)
+                idxs.append(len(images) - 1)
+
+        # Position-aware PDF text + inline image marker extraction so images above a section heading
+        # are assigned only to the preceding section and never bleed into the section below.
+        placed_idxs: set[int] = set()
+        section_input_text = text
+        has_md_headings = False
+        if pdf_reader is not None and pno - 1 < len(raw_pdf_pages):
+            marked_text, placed_idxs = _extract_pdf_page_text_with_markers(
+                raw_pdf_pages[pno - 1],
+                pdf_reader,
+                page_named_idxs,
+            )
+            if placed_idxs or any(h in marked_text for h in ("## ", "### ", "#### ")):
+                section_input_text = normalise_whitespace(marked_text)
+                has_md_headings = any(h in section_input_text for h in ("## ", "### ", "#### "))
+
+        page_stack: list[tuple[int, str]] = []
+        secs, n = (
+            split_text_into_sections(
+                section_input_text,
+                markdown=False,
+                min_headings=1,
+                page=pno,
+                stack=page_stack,
+            )
+            if section_input_text
+            else ([], 0)
+        )
+        if placed_idxs:
+            unplaced = [i for i in idxs if i not in placed_idxs]
+            cleaned_secs: list[Section] = []
+            for s in secs:
+                clean_txt, sec_imgs = _strip_pdf_image_markers(s.text)
+                s.text = clean_txt
+                s.image_indexes = sec_imgs + [i for i in unplaced if i not in sec_imgs]
+                if s.text or s.image_indexes:
+                    cleaned_secs.append(s)
+            secs = cleaned_secs
+            idxs = unplaced  # already scoped per section
+        heading_total += n + (1 if has_md_headings else 0)
         per_page.append((secs, n, idxs))
     if heading_total >= 3:
         sections: list[Section] = []
         for secs, _, idxs in per_page:
             if secs and idxs:
-                secs[0].image_indexes = idxs
+                for s in secs:
+                    if not s.image_indexes:
+                        s.image_indexes = list(idxs)
             sections.extend(secs)
         return ParsedDocument(sections, images, structured=True, source_format="pdf")
-    # no usable structure: one block so overlap windows can span page boundaries
-    joined = "\n\n".join(normalise_whitespace(p) for p in pages if p.strip())
-    sec = Section((), joined, image_indexes=list(range(len(images))))
-    return ParsedDocument([sec] if joined else [], images, structured=False, source_format="pdf")
+    # Unstructured PDF -> Layout-Aware and Page-Level sections (1 Section per page with page number and page-scoped images)
+    page_sections: list[Section] = []
+    for pno, (_, _, idxs) in enumerate(per_page, 1):
+        page_text = normalise_whitespace(pages[pno - 1])
+        if page_text or idxs:
+            page_sections.append(
+                Section(
+                    heading_path=(f"Page {pno}",),
+                    text=page_text,
+                    page=pno,
+                    image_indexes=idxs,
+                    chunk_type="page_layout",
+                    layout_type="page_block",
+                )
+            )
+    return ParsedDocument(page_sections, images, structured=False, source_format="pdf")
 
 
 # ---------------------------------------------------------------- entry point

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import httpx
@@ -22,11 +23,13 @@ from app.services.ingestion.service import IngestionService
 from app.services.ingestion.vector_store import (
     GcpFirestoreVectorStore,
     InMemoryVectorStore,
+    MultiTenantVectorStoreRouter,
 )
 from app.services.rag.query_service import (
     NO_ANSWER_MESSAGE,
     RagQueryService,
     VertexGeminiAnswerGenerator,
+    create_rag_query_service,
 )
 
 
@@ -40,7 +43,10 @@ def rag_api(monkeypatch, tmp_path):
     from app.services.ingestion.app_config import ApplicationConfigRegistry
     from app.services.ingestion.asset_store import LocalAssetStore
 
-    store = InMemoryVectorStore()
+    store = MultiTenantVectorStoreRouter(
+        store_factory=lambda _tid, coll: InMemoryVectorStore(collection=coll),
+        collection_resolver=settings.vector_collection_for_tenant,
+    )
     app_configs = ApplicationConfigRegistry(settings.application_config_path)
     asset_store = LocalAssetStore(tmp_path / "assets")
     ingestion = IngestionService(
@@ -242,6 +248,27 @@ def test_structured_vs_unstructured_chunking_and_original_image_preservation(rag
     assert top_cit["chunking_strategy"] == "structure_aware"
     assert top_cit["image_uris"] == res_struct.image_uris
 
+    image_resp = client.get(
+        "/ingestion/assets",
+        params={
+            "uri": res_struct.image_uris[0],
+            "application_id": "CustomerExperience",
+        },
+    )
+    assert image_resp.status_code == 200
+    assert image_resp.content == raw_png
+    assert image_resp.headers["content-type"] == "image/png"
+
+    cross_tenant_image_resp = client.get(
+        "/ingestion/assets",
+        params={
+            "uri": res_struct.image_uris[0],
+            "application_id": "CustomerExperience",
+        },
+        headers={"X-Tenant-ID": "sales"},
+    )
+    assert cross_tenant_image_resp.status_code == 404
+
     # 3. Unstructured large document uses recursive_overlap chunking and batched embedding
     large_unstructured = "Continuous unstructured field technician notes on turbine vibration. " * 120
     res_unstruct = ingestion.ingest_text(
@@ -253,6 +280,49 @@ def test_structured_vs_unstructured_chunking_and_original_image_preservation(rag
     assert res_unstruct.structured is False
     assert res_unstruct.chunking_strategy == "recursive_overlap"
     assert res_unstruct.chunks >= 6
+
+
+def test_gcs_asset_store_limits_reads_to_configured_bucket_and_tenant():
+    from sdk.errors import NotFoundError
+
+    from app.services.ingestion.asset_store import GcsAssetStore
+
+    class FakeStorage:
+        def __init__(self):
+            self.downloaded_objects = []
+
+        def download_bytes(self, object_name):
+            self.downloaded_objects.append(object_name)
+            return b"image-bytes"
+
+    storage = FakeStorage()
+    asset_store = GcsAssetStore(storage, bucket_name="private-bucket", prefix="assets")
+    uri = "gs://private-bucket/assets/technical/CustomerExperience/doc/image.png"
+
+    assert asset_store.get(
+        uri=uri,
+        tenant_id="technical",
+        application_id="CustomerExperience",
+    ) == (b"image-bytes", "image/png")
+    assert storage.downloaded_objects == [
+        "assets/technical/CustomerExperience/doc/image.png"
+    ]
+
+    with pytest.raises(NotFoundError):
+        asset_store.get(
+            uri="gs://other-bucket/assets/technical/CustomerExperience/doc/image.png",
+            tenant_id="technical",
+            application_id="CustomerExperience",
+        )
+    with pytest.raises(NotFoundError):
+        asset_store.get(
+            uri="gs://private-bucket/assets/sales/CustomerExperience/doc/image.png",
+            tenant_id="technical",
+            application_id="CustomerExperience",
+        )
+    assert storage.downloaded_objects == [
+        "assets/technical/CustomerExperience/doc/image.png"
+    ]
 
 
 def test_dynamic_new_application_config_and_gcp_firestore_vector_store(rag_api):
@@ -345,6 +415,59 @@ def test_dynamic_new_application_config_and_gcp_firestore_vector_store(rag_api):
     assert any(p.endswith(":runQuery") for _, p in calls)
 
 
+def test_firestore_delete_document_removes_version_points():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        if request.url.path.endswith(":runQuery"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "document": {
+                            "name": (
+                                "projects/p/databases/(default)/documents/"
+                                "rag_chunks/old-point-1"
+                            )
+                        }
+                    },
+                    {
+                        "document": {
+                            "name": (
+                                "projects/p/databases/(default)/documents/"
+                                "rag_chunks/old-point-2"
+                            )
+                        }
+                    },
+                ],
+            )
+        return httpx.Response(200, json={"writeResults": [{}, {}]})
+
+    class Creds:
+        valid = True
+        token = "gcp-tok"
+
+    store = GcpFirestoreVectorStore(
+        project_id="p",
+        credentials_getter=lambda: Creds(),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    store.delete_document("old-version")
+
+    query = next(body for path, body in requests if path.endswith(":runQuery"))
+    field_filter = query["structuredQuery"]["where"]["fieldFilter"]
+    assert field_filter["field"]["fieldPath"] == "doc_id"
+    assert field_filter["value"]["stringValue"] == "old-version"
+
+    commit = next(body for path, body in requests if path.endswith(":commit"))
+    assert commit["writes"] == [
+        {"delete": "projects/p/databases/(default)/documents/rag_chunks/old-point-1"},
+        {"delete": "projects/p/databases/(default)/documents/rag_chunks/old-point-2"},
+    ]
+
+
 def test_rag_query_no_answer_grounding_and_prompt_injection_guard(rag_api):
     client, _, _ = rag_api
 
@@ -390,7 +513,10 @@ def test_rag_query_sse_streaming_and_vertex_gemini_generator(rag_api):
     assert "event: token" in r_stream.text
     assert "event: done" in r_stream.text
 
+    request_bodies = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(request.content)
         return httpx.Response(
             200,
             json={
@@ -414,3 +540,341 @@ def test_rag_query_sse_streaming_and_vertex_gemini_generator(rag_api):
     ans = svc.query("How long does onboarding take?", application_id="CustomerExperience")
     assert ans.answer == "Onboarding takes 14 days [1]."
     assert ans.grounded is True
+    prompt = json.loads(request_bodies[0])["contents"][0]["parts"][0]["text"]
+    assert "Markdown table" in prompt
+    assert "do not merely identify a document" in prompt
+
+
+def test_vertex_answer_generator_selection_is_independent_of_embedding_provider(rag_api, monkeypatch):
+    _, ingestion, _ = rag_api
+
+    import app.services.rag.query_service as query_service
+
+    monkeypatch.setattr(query_service, "get_ingestion_service", lambda: ingestion)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_provider", "vertex_ai")
+    monkeypatch.setattr(settings, "embedding_provider", "hash")
+    monkeypatch.setattr(settings, "llm_model", "gemini-3.5-flash-lite")
+
+    service = create_rag_query_service(settings)
+    assert isinstance(service._generator, VertexGeminiAnswerGenerator)
+    assert "/models/gemini-3.5-flash-lite:generateContent" in service._generator._url
+
+
+def test_tenant_config_name_skills_allowed_types_and_structured_headings_sections_subsections(rag_api):
+    client, ingestion, _ = rag_api
+
+    # 1. Inspect configured tenants (1. Technical, 2. Sales, 3. Product) from application_taxonomy_config.json
+    tenants = client.get("/ingestion/tenants").json()
+    tenant_ids = [t["tenant_id"] for t in tenants]
+    assert tenant_ids[:3] == ["technical", "sales", "product"]
+
+    tech_cfg = client.get("/ingestion/tenants/config", headers={"X-Tenant-ID": "technical"}).json()
+    assert tech_cfg["tenant_id"] == "technical"
+    assert tech_cfg["tenant_name"] == "Technical"
+    assert tech_cfg["vector_db_collection"] == "rag_chunks_technical"
+    assert "hydraulic-repair" in tech_cfg["skills"]
+    assert "plc-programming" in tech_cfg["skills"]
+    assert ".pdf" in tech_cfg["allowed_types"] and ".docx" in tech_cfg["allowed_types"]
+
+    sales_cfg = client.get("/ingestion/tenants/config", headers={"X-Tenant-ID": "sales"}).json()
+    assert sales_cfg["tenant_id"] == "sales"
+    assert sales_cfg["tenant_name"] == "Sales"
+    assert sales_cfg["vector_db_collection"] == "rag_chunks_sales"
+    assert "discount-approval" in sales_cfg["skills"] and "pricing" in sales_cfg["skills"]
+
+    product_cfg = client.get("/ingestion/tenants/config", headers={"X-Tenant-ID": "product"}).json()
+    assert product_cfg["tenant_id"] == "product"
+    assert product_cfg["tenant_name"] == "Product"
+    assert product_cfg["vector_db_collection"] == "rag_chunks_product"
+    assert "product-specs" in product_cfg["skills"] and "roadmap-planning" in product_cfg["skills"]
+
+    # 2. Customize tenant allowed_types & skills via PUT /ingestion/tenants/{tenant_id}/config
+    upd = client.put(
+        "/ingestion/tenants/custom-tenant/config",
+        json={
+            "tenant_name": "Custom Robotics Ltd",
+            "skills": ["servo-tuning", "vision-calibration"],
+            "allowed_types": [".md", ".pdf"],
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.json()["tenant_name"] == "Custom Robotics Ltd"
+    assert upd.json()["skills"] == ["servo-tuning", "vision-calibration"]
+    assert upd.json()["allowed_types"] == [".md", ".pdf"]
+
+    # 3. Uploading/ingesting a file extension NOT in the tenant's allowed_types is rejected
+    from sdk.errors import BadRequestError
+
+    with pytest.raises(BadRequestError, match="not in allowed_types"):
+        ingestion.ingest_bytes(
+            b"col1,col2\n1,2\n",
+            filename="report.csv",
+            source="gcs://custom/report.csv",
+            application_id="CustomerExperience",
+            tenant_id="custom-tenant",
+        )
+
+    # 4. Ingest a structured Markdown document with Heading -> Section -> Sub-section
+    structured_md = (
+        "# Chapter 1: Robotic Arm Maintenance\n"
+        "Overview of robotic arm maintenance schedule, safety checks, and quarterly inspection intervals "
+        "for all articulated industrial manipulators.\n\n"
+        "## 1.1 Drive System\n"
+        "Drive system inspection steps including harmonic gearbox lubrication, torque sensor verification, "
+        "and belt tensioning procedures across all six axes.\n\n"
+        "### 1.1.1 Servo Motor Alignment\n"
+        "Perform servo tuning and vision calibration using the laser alignment tool to within 0.02 mm "
+        "before locking the encoder collar."
+    ).encode("utf-8")
+
+    res_md = ingestion.ingest_bytes(
+        structured_md,
+        filename="arm_manual.md",
+        source="gcs://custom/arm_manual.md",
+        application_id="CustomerExperience",
+        tenant_id="custom-tenant",
+    )
+    assert res_md.structured is True
+    assert res_md.chunking_strategy == "structure_aware"
+    # Auto-detected skills from tenant's configured skills catalog ("servo-tuning", "vision-calibration")
+    assert res_md.taxonomy["technical_skills"] == ["servo-tuning", "vision-calibration"]
+
+    # Verify stored vector payload carries heading, section, subsection, tenant_name, and data_classification
+    pts = [
+        p
+        for p in ingestion._store._points.values()
+        if p.payload.get("document_id") == res_md.document_id
+    ]
+    assert len(pts) >= 1
+    sub_pt = next(p for p in pts if "0.02 mm" in p.payload["text"])
+    assert sub_pt.payload["tenant_name"] == "Custom Robotics Ltd"
+    assert sub_pt.payload["data_classification"] == "structured"
+    assert sub_pt.payload["heading"] == "Chapter 1: Robotic Arm Maintenance"
+    assert (
+        sub_pt.payload["section"]
+        == "Chapter 1: Robotic Arm Maintenance > 1.1 Drive System > 1.1.1 Servo Motor Alignment"
+    )
+    assert sub_pt.payload["subsection"] == "1.1.1 Servo Motor Alignment"
+
+    # 5. Test POST /ingestion/upload direct file upload & immediate ingestion endpoint
+    up_resp = client.post(
+        "/ingestion/upload",
+        headers={"X-Tenant-ID": "custom-tenant"},
+        data={
+            "application_id": "CustomerExperience",
+            "brand": "acme",
+            "series": "r100",
+            "model": "r120",
+        },
+        files={"file": ("servo_guide.md", structured_md, "text/markdown")},
+    )
+    assert up_resp.status_code == 201
+    up_body = up_resp.json()
+    assert up_body["tenant_id"] == "custom-tenant"
+    assert up_body["application_id"] == "CustomerExperience"
+    assert up_body["structured"] is True
+    assert up_body["chunking_strategy"] == "structure_aware"
+    assert up_body["taxonomy"]["brand"] == "acme"
+    assert up_body["taxonomy"]["technical_skills"] == ["servo-tuning", "vision-calibration"]
+
+    # 6. Test POST /ingestion/demo/seed for the 3 Demo Tenants (1. Technical, 2. Sales, 3. Product)
+    seed_resp = client.post("/ingestion/demo/seed")
+    assert seed_resp.status_code == 201
+    seeded = seed_resp.json()["tenants_seeded"]
+    assert [s["tenant_id"] for s in seeded] == ["technical", "sales", "product"]
+
+    # Query 1: Technical tenant retrieves structured DOCX with image_uris + linked safety lockout notes
+    q_tech = client.post(
+        "/rag/query",
+        headers={"X-Tenant-ID": "technical"},
+        json={
+            "application_id": "CustomerExperience",
+            "query": "How do I calibrate the X520-Pro hydraulic relief valve to 320 bar?",
+            "brand": "acme",
+            "top_k": 1,
+        },
+    ).json()
+    assert q_tech["tenant_id"] == "technical"
+    assert q_tech["vector_db_collection"] == "rag_chunks_technical"
+    assert q_tech["grounded"] is True
+    assert len(q_tech["images"]) == 1
+    assert len(q_tech["linked_documents_included"]) == 1
+
+    # Query 2: Sales tenant retrieves structured CPQ discount tiers + linked MSA payment terms
+    q_sales = client.post(
+        "/rag/query",
+        headers={"X-Tenant-ID": "sales"},
+        json={
+            "application_id": "CPQ",
+            "query": "What is the discount approval rule above 25%?",
+            "brand": "acme",
+            "top_k": 1,
+        },
+    ).json()
+    assert q_sales["tenant_id"] == "sales"
+    assert q_sales["vector_db_collection"] == "rag_chunks_sales"
+    assert q_sales["grounded"] is True
+    assert len(q_sales["linked_documents_included"]) == 1
+
+    # Query 3: Product tenant retrieves structured product datasheet + linked SKU BOM CSV catalog
+    q_prod = client.post(
+        "/rag/query",
+        headers={"X-Tenant-ID": "product"},
+        json={
+            "application_id": "CPQ",
+            "query": "What are the X520-Pro flagship specifications and ISO compliance?",
+            "brand": "acme",
+            "top_k": 1,
+        },
+    ).json()
+    assert q_prod["tenant_id"] == "product"
+    assert q_prod["vector_db_collection"] == "rag_chunks_product"
+    assert q_prod["grounded"] is True
+    assert len(q_prod["linked_documents_included"]) == 1
+
+    # Verify each tenant's chunks live in a separate dedicated VectorStore instance
+    assert set(ingestion._store.stores.keys()) >= {"technical", "sales", "product"}
+    assert ingestion._store.store_for_tenant("technical").collection == "rag_chunks_technical"
+    assert ingestion._store.store_for_tenant("sales").collection == "rag_chunks_sales"
+    assert ingestion._store.store_for_tenant("product").collection == "rag_chunks_product"
+
+
+def test_structured_entity_centric_table_summary_and_unstructured_layout_page_parent_child_contextual(
+    rag_api,
+):
+    _, ingestion, _ = rag_api
+
+    # 1. STRUCTURED DATA: Entity-Centric / Grouped Chunking + Table-Level Summary Indexing (CSV/XLSX/JSON/XML/Tables)
+    sku_csv = (
+        "sku,model,series,pressure_bar,controller\n"
+        "ACM-520A,x520-pro,x500,320,EtherCAT-Redundant\n"
+        "ACM-520B,x520-pro,x500,320,Profinet-Standard\n"
+        "ACM-510A,x510-lite,x500,180,Modbus-Basic\n"
+    ).encode("utf-8")
+
+    res_csv = ingestion.ingest_bytes(
+        sku_csv,
+        filename="acme/x500/sku_matrix.csv",
+        source="gcs://product/acme/x500/sku_matrix.csv",
+        application_id="CPQ",
+        tenant_id="product",
+    )
+    assert res_csv.structured is True
+    assert res_csv.chunking_strategy == "structure_aware"
+
+    csv_points = [
+        p
+        for p in ingestion._store.store_for_tenant("product")._points.values()
+        if p.payload.get("document_id") == res_csv.document_id
+    ]
+    chunk_types = {p.payload["chunk_type"] for p in csv_points}
+    assert "table_summary" in chunk_types
+    assert "entity_group" in chunk_types
+
+    summary_pt = next(p for p in csv_points if p.payload["chunk_type"] == "table_summary")
+    assert summary_pt.payload["chunking_sub_strategy"] == "entity_centric_and_table_summary"
+    assert summary_pt.payload["row_count"] == 3
+    assert summary_pt.payload["table_columns"] == [
+        "sku",
+        "model",
+        "series",
+        "pressure_bar",
+        "controller",
+    ]
+    assert "Table Summary for sku_matrix.csv" in summary_pt.payload["text"]
+
+    entity_pts = [p for p in csv_points if p.payload["chunk_type"] == "entity_group"]
+    assert len(entity_pts) == 3
+    assert {p.payload["entity_key"] for p in entity_pts} == {
+        "sku:ACM-520A",
+        "sku:ACM-520B",
+        "sku:ACM-510A",
+    }
+
+    # 3. Verify LocalQdrantVectorStore creates physical on-disk Qdrant DB files per tenant & persists across restarts
+    from app.services.ingestion.vector_store import LocalQdrantVectorStore, VectorPoint
+
+    q_db_path = ingestion._store.store_for_tenant("technical")
+    local_qdrant = LocalQdrantVectorStore(
+        db_path=str(ingestion.asset_store._root / "technical_qdrant.sqlite3"),
+        collection="rag_chunks_technical",
+    )
+    local_qdrant.ensure_collection(4)
+    local_qdrant.ensure_facet_indexes(["brand", "model"])
+    local_qdrant.upsert(
+        [
+            VectorPoint(
+                id="pt-q1",
+                vector=[1.0, 0.0, 0.0, 0.0],
+                payload={
+                    "tenant_id": "technical",
+                    "application_id": "CustomerExperience",
+                    "document_id": "doc-q1",
+                    "doc_id": "doc-q1-v1",
+                    "brand": "acme",
+                    "text": "Persisted in dedicated tenant Qdrant DB file",
+                },
+            )
+        ]
+    )
+    assert local_qdrant.count() == 1
+
+    # Re-open from disk (simulating server restart)
+    reopened_qdrant = LocalQdrantVectorStore(
+        db_path=str(ingestion.asset_store._root / "technical_qdrant.sqlite3"),
+        collection="rag_chunks_technical",
+    )
+    assert reopened_qdrant.count() == 1
+    q_hits = reopened_qdrant.search(
+        [1.0, 0.0, 0.0, 0.0],
+        limit=1,
+        tenant_id="technical",
+        application_id="CustomerExperience",
+        filters={"brand": ["acme", "*"]},
+    )
+    assert len(q_hits) == 1
+    assert q_hits[0][1].payload["text"] == "Persisted in dedicated tenant Qdrant DB file"
+
+    # 2. UNSTRUCTURED DATA: Layout-Aware & Page-Level + Hierarchical (Parent-Child) + Contextual Enrichment + Recursive Splitting
+    unstructured_multi_page = (
+        "--- Page 1 ---\n"
+        "Field Technician Turbine Vibration Inspection Report for Plant North.\n\n"
+        "- Check bearing housing temperature every 4 hours\n"
+        "- Verify lubrication oil viscosity and pressure relief valve\n"
+        "- Inspect coupling alignment laser readings\n\n"
+        + ("Continuous unstructured vibration telemetry observations on rotor shaft harmonics. " * 25)
+        + "\n--- Page 2 ---\n"
+        "| Sensor | Threshold | Unit |\n"
+        "| VIB-01 | 4.5 | mm/s |\n"
+        "| VIB-02 | 2.8 | mm/s |\n\n"
+        + ("Secondary acoustics diagnostic log and root cause notes for bearing wear. " * 20)
+    )
+
+    res_unstruct = ingestion.ingest_text(
+        unstructured_multi_page,
+        source="gcs://technical/turbine_field_report.txt",
+        filename="turbine_field_report.txt",
+        application_id="CustomerExperience",
+        tenant_id="technical",
+    )
+    assert res_unstruct.structured is False
+    assert res_unstruct.chunking_strategy == "recursive_overlap"
+
+    unstruct_pts = [
+        p
+        for p in ingestion._store.store_for_tenant("technical")._points.values()
+        if p.payload.get("document_id") == res_unstruct.document_id
+    ]
+    assert len(unstruct_pts) >= 4
+    for pt in unstruct_pts:
+        assert pt.payload["chunk_type"] == "hierarchical_child"
+        assert (
+            pt.payload["chunking_sub_strategy"]
+            == "layout_page_hierarchical_parent_child_contextual_recursive"
+        )
+        assert pt.payload["parent_chunk_id"].startswith("parent-p")
+        assert len(pt.payload["parent_text"]) >= len(pt.payload["text"])
+        assert "Layout:" in pt.payload["contextual_header"]
+        assert pt.payload["page"] in (1, 2)
+        assert pt.payload["layout_type"] in {"prose", "list", "tabular", "mixed_layout"}

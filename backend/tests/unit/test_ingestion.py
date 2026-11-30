@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
 
 import httpx
 import pytest
@@ -178,6 +180,25 @@ def test_ingest_is_idempotent_and_searchable():
     top = store.search(svc._embedder.embed_query("Qdrant embeddings"), limit=1)[0][1]
     assert top.payload["tenant"] == "t1" and top.payload["source"] == "gcs://a.txt"
     assert "Qdrant" in top.payload["text"]
+
+
+def test_ingest_changed_content_replaces_previous_vector_version():
+    svc, store = make_service()
+    source = "gcs://manuals/diagnostic-guide.pdf"
+    first = svc.ingest_text("Old diagnostic procedure and threshold.", source=source, filename="guide.pdf")
+    updated = svc.ingest_text("Updated diagnostic procedure and threshold.", source=source, filename="guide.pdf")
+
+    assert first.document_id == updated.document_id
+    assert first.doc_id != updated.doc_id
+    assert not updated.skipped
+
+    hits = store.search(svc._embedder.embed_query("Updated diagnostic procedure"), limit=10)
+    assert hits
+    assert all(point.payload["doc_id"] == updated.doc_id for _, point in hits)
+    assert all("Updated diagnostic procedure" in point.payload["text"] for _, point in hits)
+
+    repeated = svc.ingest_text("Updated diagnostic procedure and threshold.", source=source, filename="guide.pdf")
+    assert repeated.skipped
 
 
 # ---------------------------------------------------------------- adapters
@@ -561,6 +582,35 @@ def test_google_cloud_pubsub_publish_pull_push_and_gcs_object_finalize(api):
     assert any(p.endswith(":publish") for _, p in calls)
     assert any(p.endswith(":pull") for _, p in calls)
     assert any(p.endswith(":acknowledge") for _, p in calls)
+
+
+def test_get_ingestion_service_initializes_once_for_concurrent_requests(monkeypatch):
+    import app.services.ingestion.factory as factory
+
+    start = Barrier(8)
+    build_lock = Lock()
+    builds = 0
+    service = object()
+
+    def build_service():
+        nonlocal builds
+        with build_lock:
+            builds += 1
+        time.sleep(0.02)
+        return service
+
+    monkeypatch.setattr(factory, "_ingestion_service", None)
+    monkeypatch.setattr(factory, "create_ingestion_service", build_service)
+
+    def resolve_service(_):
+        start.wait()
+        return factory.get_ingestion_service()
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        services = list(executor.map(resolve_service, range(8)))
+
+    assert builds == 1
+    assert all(result is service for result in services)
 
 
 def test_sqlite_persistent_state_store_survives_restart(tmp_path):

@@ -33,13 +33,14 @@ from app.services.ingestion.factory import get_ingestion_service
 from app.services.ingestion.registry import DEFAULT_APPLICATION_ID, validate_application_id
 from app.services.ingestion.service import IngestionService
 from app.services.ingestion.vector_store import VectorPoint
+from app.services.rag.prompts import (
+    DEFAULT_NO_ANSWER_MESSAGE,
+    get_rag_prompt_template,
+)
 
 logger = logging.getLogger("app.rag.query")
 
-NO_ANSWER_MESSAGE = (
-    "I could not find relevant information in the indexed documents for this application "
-    "to answer your question."
-)
+NO_ANSWER_MESSAGE = DEFAULT_NO_ANSWER_MESSAGE
 
 _INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.IGNORECASE),
@@ -78,11 +79,25 @@ class RetrievedChunk:
     score: float
     text: str
     is_linked_document: bool = False
+    vss_score: float = 0.0
+    semantic_boost: float = 0.0
+    facet_boost: float = 0.0
+    heading: str = ""
     section: str = ""
+    subsection: str = ""
     heading_path: list[str] = field(default_factory=list)
     page: int | None = None
     image_uris: list[str] = field(default_factory=list)
     chunking_strategy: str = ""
+    chunking_sub_strategy: str = ""
+    chunk_type: str = ""
+    entity_key: str = ""
+    table_columns: list[str] = field(default_factory=list)
+    row_count: int = 0
+    parent_chunk_id: str = ""
+    parent_text: str = ""
+    contextual_header: str = ""
+    layout_type: str = ""
     taxonomy: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -97,6 +112,8 @@ class RagAnswer:
     citations: list[RetrievedChunk]
     linked_documents_included: list[str]
     images: list[str] = field(default_factory=list)
+    vector_db_collection: str = ""
+    retrieval_strategy: str = "hybrid_vss_cosine_semantic_rerank"
 
 
 class AnswerGenerator(Protocol):
@@ -127,7 +144,7 @@ class VertexGeminiAnswerGenerator:
         *,
         project_id: str,
         region: str,
-        model: str = "gemini-2.0-flash",
+        model: str = "gemini-3.5-flash-lite",
         credentials_getter=None,  # noqa: ANN001
         timeout_seconds: float = 45.0,
         http_client: httpx.Client | None = None,
@@ -138,7 +155,7 @@ class VertexGeminiAnswerGenerator:
         )
         self._credentials_getter = credentials_getter
         self._timeout = timeout_seconds
-        self._client = http_client
+        self._client = http_client or httpx.Client(timeout=timeout_seconds)
 
     def _token(self) -> str:
         if self._credentials_getter is None:
@@ -150,37 +167,38 @@ class VertexGeminiAnswerGenerator:
             creds.refresh(Request())
         return creds.token
 
-    def generate(self, query: str, chunks: Sequence[RetrievedChunk]) -> str:
+    def generate(
+        self,
+        query: str,
+        chunks: Sequence[RetrievedChunk],
+        *,
+        tenant_id: str = DEFAULT_TENANT_ID,
+    ) -> str:
         if not chunks:
             return NO_ANSWER_MESSAGE
-        context_blocks = "\n\n".join(
-            f"[{c.citation_index}] (source: {c.source}, section: {c.section or '-'}, "
-            f"document_id: {c.document_id})\n{c.text}"
-            for c in chunks
-        )
-        prompt = (
-            "You are an enterprise RAG assistant. Answer the user's question using ONLY the "
-            "numbered context passages below. Cite every factual claim with its bracketed number "
-            "(e.g. [1], [2]). If the context does not contain the answer, reply with: "
-            f"{NO_ANSWER_MESSAGE!r}\n\n"
-            f"Context:\n{context_blocks}\n\n"
-            f"Question: {query}\nAnswer:"
+        template = get_rag_prompt_template(tenant_id)
+        # Send top 3 chunks to Gemini so generation stays fast (< 3s) and accurate
+        prompt = template.format_prompt(
+            query=query,
+            chunks=chunks[:3],
+            no_answer_message=NO_ANSWER_MESSAGE,
         )
         body = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+            "generationConfig": {
+                "temperature": template.temperature,
+                "maxOutputTokens": template.max_output_tokens,
+            },
         }
         headers = {"Authorization": f"Bearer {self._token()}"}
         try:
-            client = self._client or httpx.Client(timeout=self._timeout)
-            try:
-                resp = client.post(self._url, json=body, headers=headers)
-            finally:
-                if self._client is None:
-                    client.close()
+            resp = self._client.post(self._url, json=body, headers=headers)
         except httpx.HTTPError as exc:
-            logger.error("Vertex Gemini generation failed: %s", exc)
-            raise GenerationError(f"Vertex Gemini request failed: {exc}") from exc
+            logger.warning("Vertex Gemini HTTP error (%s); falling back to extractive answer", exc)
+            return NO_ANSWER_MESSAGE
+        if resp.status_code == 429:
+            logger.warning("Vertex Gemini HTTP 429 quota exceeded; falling back to extractive answer")
+            return NO_ANSWER_MESSAGE
         if resp.status_code != 200:
             logger.error("Vertex Gemini HTTP %s: %s", resp.status_code, resp.text[:300])
             raise GenerationError(f"Vertex Gemini failed with HTTP {resp.status_code}")
@@ -191,13 +209,121 @@ class VertexGeminiAnswerGenerator:
         return text or NO_ANSWER_MESSAGE
 
 
+_CONVERSATIONAL_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "describe",
+    "detail", "details", "discuss", "do", "does", "explain", "for", "from", "give",
+    "help", "how", "i", "in", "info", "information", "is", "it", "list", "me",
+    "mean", "means", "more", "need", "of", "on", "or", "overview", "please",
+    "provide", "question", "regard", "regarding", "section", "show", "summarize",
+    "summary", "tell", "that", "the", "this", "to", "topic", "understand", "use",
+    "used", "using", "want", "what", "when", "where", "which", "who", "why",
+    "with", "work", "works", "would", "you", "about",
+})
+
+_LEADING_BOILERPLATE_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|would\s+you|i\s+want\s+to\s+know|i\s+need(?:\s+to\s+know)?|"
+    r"explain|describe|tell\s+me|show\s+me|give\s+me|provide|summarize|list|what\s+is|what\s+are|"
+    r"how\s+to|how\s+do\s+i|how\s+does|where\s+is|where\s+are|details?\s+on|details?\s+about|"
+    r"information\s+on|information\s+about|overview\s+of|guide\s+for|steps?\s+for|steps?\s+to|"
+    r"procedure\s+for|about|on|for|regarding|the|a|an)\s+)+",
+    re.IGNORECASE,
+)
+
+_TRAILING_BOILERPLATE_RE = re.compile(
+    r"(?:\s+(?:in\s+detail|in\s+details|with\s+steps|with\s+images|with\s+examples|procedure|"
+    r"process|steps|feature|function|functionality|work|works|working|please|thanks|thank\s+you|\?+))+$",
+    re.IGNORECASE,
+)
+
+
+def extract_core_topic(query: str) -> str:
+    """Strip conversational prefixes and suffixes from a user question to recover the core topic/section name.
+
+    For example:
+      - ``'explain about rate control'`` -> ``'rate control'``
+      - ``'Can you please tell me how to perform Autopilot System Calibration in detail?'`` -> ``'Autopilot System Calibration'``
+    """
+    cleaned = re.sub(r"\s+", " ", query.strip()).strip(" ?!.")
+    core = _LEADING_BOILERPLATE_RE.sub("", cleaned).strip()
+    core = _TRAILING_BOILERPLATE_RE.sub("", core).strip(" ?!.")
+    if len(core) >= 3:
+        return core
+    tokens = [
+        t for t in re.findall(r"[\w\-/]+", cleaned)
+        if t.lower() not in _CONVERSATIONAL_STOPWORDS
+    ]
+    return " ".join(tokens) if tokens else cleaned
+
+
+def _is_toc_chunk(text: str, section: str = "") -> bool:
+    """Detect Table-of-Contents (TOC), Glossary, or chapter cover-page list chunks so actual procedure pages outrank them."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    first_lower = lines[0].lower()
+    if first_lower in {"contents", "table of contents", "glossary", "index"}:
+        return True
+    trailing_page_num_lines = sum(
+        1 for ln in lines if re.search(r"[A-Za-z]\s+\d{1,4}\s*$", ln)
+    )
+    if len(lines) >= 4 and trailing_page_num_lines / len(lines) >= 0.6:
+        return True
+    # Chapter cover page that starts with a list of 6+ short title lines (<= 45 chars, no periods)
+    short_title_lines = sum(
+        1 for ln in lines[:12]
+        if 3 <= len(ln) <= 45 and not ln.endswith((".", ":", ";")) and not ln.startswith(("l ", "• ", "- "))
+    )
+    if len(lines) >= 8 and short_title_lines >= 7:
+        return True
+    return False
+
+
 def _lexical_overlap_boost(query: str, text: str, section: str = "") -> float:
-    q_terms = {t for t in re.findall(r"\w+", query.lower()) if len(t) > 2}
+    core_topic = extract_core_topic(query)
+    q_terms = {
+        t for t in re.findall(r"\w+", core_topic.lower())
+        if len(t) > 2 and t not in _CONVERSATIONAL_STOPWORDS
+    }
+    if not q_terms:
+        q_terms = {t for t in re.findall(r"\w+", query.lower()) if len(t) > 2}
     if not q_terms:
         return 0.0
     combined = f"{section} {text}".lower()
     doc_terms = set(re.findall(r"\w+", combined))
-    return 0.15 * (len(q_terms & doc_terms) / len(q_terms))
+    boost = 0.18 * (len(q_terms & doc_terms) / len(q_terms))
+    # Exact phrase or standalone section-heading line match inside the chunk (using core_topic)
+    q_clean = re.sub(r"\s+", " ", core_topic.strip().lower())
+    sec_clean = re.sub(r"\s+", " ", section.strip().lower())
+    if len(q_clean) >= 4:
+        has_heading_line = False
+        has_sub_heading_line = False
+        has_bullet_mention = False
+        if sec_clean == q_clean or sec_clean.endswith(f"> {q_clean}"):
+            has_heading_line = True
+        for ln in text.splitlines():
+            ln_clean = re.sub(r"\s+", " ", ln.strip().lower()).rstrip(".")
+            if ln_clean == q_clean:
+                has_heading_line = True
+                break
+            if re.sub(r"^(?:[-*•l]|\d+[.)])\s+", "", ln_clean) == q_clean:
+                has_bullet_mention = True
+            elif (
+                len(ln_clean) <= len(q_clean) + 25
+                and ln_clean.endswith(q_clean)
+                and not ln_clean.endswith((":", ";"))
+            ):
+                has_sub_heading_line = True
+        if has_heading_line:
+            boost += 0.36
+        elif has_sub_heading_line:
+            boost += 0.22
+        elif q_clean in combined and not has_bullet_mention:
+            boost += 0.08
+        elif has_bullet_mention:
+            boost -= 0.05
+    if _is_toc_chunk(text, section):
+        boost -= 0.30
+    return boost
 
 
 def _facet_boost(
@@ -269,10 +395,11 @@ class RagQueryService:
         facet_filters = build_facet_filters(app_cfg, facets)
         merged_filters: dict[str, Any] = {**(filters or {}), **facet_filters}
 
-        q_vec = self._ingestion._embedder.embed_query(clean_query)
+        core_query = extract_core_topic(clean_query)
+        q_vec = self._ingestion._embedder.embed_query(core_query)
         raw_hits = self._ingestion._store.search(
             q_vec,
-            limit=max(effective_top_k * 2, 6),
+            limit=max(effective_top_k * 5, 25),
             tenant_id=clean_tenant,
             application_id=clean_app,
             filters=merged_filters if merged_filters else None,
@@ -298,23 +425,66 @@ class RagQueryService:
                     raw_hits.append((sc, pt))
                     seen_hit_ids.add(pt.id)
 
-        reranked: list[tuple[float, VectorPoint, bool]] = []
-        seen_point_ids: set[str] = set()
-        primary_doc_ids: set[str] = set()
-        linked_target_ids: set[str] = set()
-
+        reranked: list[tuple[float, float, float, float, VectorPoint, bool]] = []
         for vec_score, pt in raw_hits:
             text_val = str(pt.payload.get("text", ""))
             sec_val = str(pt.payload.get("section", ""))
-            hybrid_score = (
-                vec_score
-                + _lexical_overlap_boost(clean_query, text_val, sec_val)
-                + _facet_boost(app_cfg, facets, pt.payload)
-            )
+            sem_boost = _lexical_overlap_boost(clean_query, text_val, sec_val)
+            fac_boost = _facet_boost(app_cfg, facets, pt.payload)
+            hybrid_score = vec_score + sem_boost + fac_boost
             if hybrid_score < effective_min_score:
                 continue
-            reranked.append((hybrid_score, pt, False))
-            seen_point_ids.add(pt.id)
+            reranked.append((hybrid_score, float(vec_score), sem_boost, fac_boost, pt, False))
+
+        reranked.sort(key=lambda item: item[0], reverse=True)
+        selected = reranked[:effective_top_k]
+
+        # Page-Header Bleed Correction & Sibling Prefetch: if a top-ranked PDF chunk is a top-of-page
+        # running header (e.g. "... | PAGE 056/500") whose section heading bled over from the bottom
+        # of the previous page (N - 1), resolve it to the matching section chunk on page (N - 1) so
+        # the actual diagnostic steps, test points, and figure from page (N - 1) are returned.
+        prefetched_siblings: dict[tuple[str, int], list[VectorPoint]] = {}
+        if (
+            selected
+            and hasattr(self._ingestion._store, "get_page_siblings")
+        ):
+            top_score, top_vss, top_sem, top_fac, top_pt, top_linked = selected[0]
+            top_txt = str(top_pt.payload.get("text", "")).strip()
+            top_sec = str(top_pt.payload.get("section", "")).strip()
+            top_page = top_pt.payload.get("page")
+            top_doc_ver = str(top_pt.payload.get("doc_id", ""))
+            if (
+                isinstance(top_page, int)
+                and top_page > 1
+                and top_doc_ver
+                and top_sec
+                and re.search(r"\bPAGE\s+0*" + str(top_page) + r"\s*/\s*\d+\b", top_txt, re.IGNORECASE)
+                and top_sec.lower() not in top_txt.lower()
+            ):
+                try:
+                    prev_page = top_page - 1
+                    prev_siblings = self._ingestion._store.get_page_siblings(
+                        doc_id=top_doc_ver,
+                        page=prev_page,
+                        tenant_id=clean_tenant,
+                        application_id=clean_app,
+                        limit=25,
+                    )
+                    prefetched_siblings[(top_doc_ver, prev_page)] = prev_siblings
+                    matching_prev = [
+                        sib for sib in prev_siblings
+                        if str(sib.payload.get("section", "")).strip() == top_sec
+                    ]
+                    if matching_prev:
+                        best_prev = matching_prev[-1]
+                        selected[0] = (top_score, top_vss, top_sem, top_fac, best_prev, top_linked)
+                except Exception:
+                    pass
+
+        seen_point_ids: set[str] = {pt.id for _, _, _, _, pt, _ in selected}
+        primary_doc_ids: set[str] = set()
+        linked_target_ids: set[str] = set()
+        for _, _, _, _, pt, _ in selected:
             doc_id = str(pt.payload.get("document_id", ""))
             if doc_id:
                 primary_doc_ids.add(doc_id)
@@ -322,9 +492,6 @@ class RagQueryService:
                     linked_target_ids.add(str(linked_id))
                 for linked_id in self._ingestion.registry.linked_ids(doc_id):
                     linked_target_ids.add(str(linked_id))
-
-        reranked.sort(key=lambda item: item[0], reverse=True)
-        selected = reranked[:effective_top_k]
 
         expanded_doc_ids: list[str] = []
         if effective_expand and selected:
@@ -343,7 +510,14 @@ class RagQueryService:
                     ldid = str(pt.payload.get("document_id", ""))
                     if ldid and ldid not in expanded_doc_ids:
                         expanded_doc_ids.append(ldid)
-                    selected.append((0.5, pt, True))
+                    selected.append((0.5, 0.5, 0.0, 0.0, pt, True))
+
+        if hasattr(self._ingestion._store, "collection_for_tenant"):
+            tenant_vec_collection = self._ingestion._store.collection_for_tenant(clean_tenant)
+        else:
+            tenant_vec_collection = getattr(
+                self._ingestion._store, "collection", f"rag_chunks_{clean_tenant}"
+            )
 
         if not selected:
             return RagAnswer(
@@ -355,33 +529,211 @@ class RagQueryService:
                 citations=[],
                 linked_documents_included=[],
                 images=[],
+                vector_db_collection=tenant_vec_collection,
             )
 
         facet_keys = {f.key for f in app_cfg.facets}
         citations: list[RetrievedChunk] = []
         all_images: list[str] = []
-        for idx, (score, pt, is_linked) in enumerate(selected, start=1):
+        page_context_cache: dict[tuple[str, int], str] = {}
+
+        for idx, (score, vss_sc, sem_b, fac_b, pt, is_linked) in enumerate(selected, start=1):
             payload = pt.payload
             img_uris = [str(u) for u in (payload.get("image_uris") or [])]
             for u in img_uris:
                 if u not in all_images:
                     all_images.append(u)
             chunk_tax = {k: payload[k] for k in facet_keys if k in payload}
+            raw_text = str(payload.get("text", ""))
+            raw_parent = str(payload.get("parent_text", ""))
+            page_no = payload.get("page")
+            doc_ver_id = str(payload.get("doc_id", ""))
+
+            # Page-Sibling Context Reassembly: if the top-ranked structured PDF/doc chunk has no
+            # parent_text, reassemble all sibling chunks on the same page (and the immediate next
+            # page when a numbered procedure continues across a page break) so the LLM receives the
+            # complete step-by-step instructions, tables, test points, and figure schematic.
+            if (
+                idx == 1
+                and not raw_parent
+                and isinstance(page_no, int)
+                and doc_ver_id
+                and hasattr(self._ingestion._store, "get_page_siblings")
+            ):
+                cache_key = (doc_ver_id, page_no)
+                if cache_key not in page_context_cache:
+                    try:
+                        siblings = prefetched_siblings.get(cache_key)
+                        if siblings is None:
+                            siblings = self._ingestion._store.get_page_siblings(
+                                doc_id=doc_ver_id,
+                                page=page_no,
+                                tenant_id=clean_tenant,
+                                application_id=clean_app,
+                                limit=25,
+                            )
+                        sib_lines: list[str] = []
+                        primary_chunk_idx = int(payload.get("chunk_index", 0) or 0)
+                        primary_sec = str(payload.get("section", "")).strip()
+                        has_subsec = " > " in primary_sec
+                        for sib in siblings:
+                            s_idx = int(sib.payload.get("chunk_index", 0) or 0)
+                            s_sec = str(sib.payload.get("section", "")).strip()
+                            s_txt = str(sib.payload.get("text", "")).strip()
+                            # When the matched chunk is a specific sub-section (e.g. "7 Fields > Change the Infill Pattern"),
+                            # skip earlier chunks above it on the same page (both text and images) and stop if a new
+                            # sibling sub-section begins below it on the same page.
+                            if has_subsec and s_idx < primary_chunk_idx and s_sec != primary_sec:
+                                continue
+                            if (
+                                has_subsec
+                                and s_idx > primary_chunk_idx
+                                and " > " in s_sec
+                                and s_sec != primary_sec
+                            ):
+                                break
+                            include_sib_imgs = (
+                                s_idx >= primary_chunk_idx
+                                or s_sec == primary_sec
+                                or s_sec.upper().startswith(("FIG", "TABLE", "SECTION"))
+                            )
+                            if include_sib_imgs:
+                                for s_img in sib.payload.get("image_uris") or []:
+                                    if str(s_img) not in img_uris:
+                                        img_uris.append(str(s_img))
+                                    if str(s_img) not in all_images:
+                                        all_images.append(str(s_img))
+                            if not s_txt:
+                                continue
+                            if s_sec and s_sec != s_txt:
+                                sib_lines.append(f"[{s_sec}]\n{s_txt}")
+                            else:
+                                sib_lines.append(s_txt)
+                        page_combined = "\n".join(sib_lines)
+                        # If this page starts a numbered step-by-step procedure (e.g. "1. ...", "2. ...")
+                        # or an incomplete bullet/subtab section (e.g. "Under Rate Control, enter details for the following subtabs:")
+                        # that continues onto page_no + 1 (and page_no + 2), append the continuation chunks and their images
+                        # until a new sibling subsection begins.
+                        has_step_1 = bool(
+                            re.search(r"(?:^|\n)\s*1[.)]\s+\S", page_combined)
+                        )
+                        has_step_3_or_more = bool(
+                            re.search(r"(?:^|\n)\s*[3-9][.)]\s+\S", page_combined)
+                        )
+                        tail_lines = [ln.strip() for ln in page_combined.splitlines() if ln.strip()][-5:]
+                        ends_mid_list_or_colon = any(
+                            ln.endswith(":") or re.match(r"^(?:[-*•l]|\d+[.)])\s+\S", ln)
+                            for ln in tail_lines
+                        )
+                        needs_next_page = (
+                            (has_step_1 and not has_step_3_or_more)
+                            or ends_mid_list_or_colon
+                        ) and len(page_combined) < 2800
+                        if needs_next_page:
+                            primary_root_sec = primary_sec.split(" > ")[0].strip()
+                            stop_continuation = False
+                            for offset_p in (1, 2):
+                                if stop_continuation or len("\n".join(sib_lines)) >= 3600:
+                                    break
+                                next_siblings = self._ingestion._store.get_page_siblings(
+                                    doc_id=doc_ver_id,
+                                    page=page_no + offset_p,
+                                    tenant_id=clean_tenant,
+                                    application_id=clean_app,
+                                    limit=15,
+                                )
+                                if not next_siblings:
+                                    break
+                                running_combined_lower = "\n".join(sib_lines).lower()
+                                for nsib in next_siblings:
+                                    ns_sec = str(nsib.payload.get("section", "")).strip()
+                                    ns_txt = str(nsib.payload.get("text", "")).strip()
+                                    ns_leaf = ns_sec.split(" > ")[-1].strip().lower() if ns_sec else ""
+                                    # Allow child subtabs explicitly listed in the section (e.g. "Settings subtab", "Modules subtab")
+                                    is_listed_subtab = bool(
+                                        ns_leaf
+                                        and (
+                                            ns_leaf.endswith("subtab")
+                                            or f"l {ns_leaf}" in running_combined_lower
+                                            or f"- {ns_leaf}" in running_combined_lower
+                                            or f"• {ns_leaf}" in running_combined_lower
+                                        )
+                                    )
+                                    is_continuation_sec = (
+                                        not ns_sec
+                                        or ns_sec == primary_sec
+                                        or ns_sec == primary_root_sec
+                                        or is_listed_subtab
+                                        or re.match(r"^\d+[.)]\s+", ns_sec) is not None
+                                    )
+                                    if not is_continuation_sec:
+                                        stop_continuation = True
+                                        break
+                                    for ns_img in nsib.payload.get("image_uris") or []:
+                                        if str(ns_img) not in img_uris:
+                                            img_uris.append(str(ns_img))
+                                        if str(ns_img) not in all_images:
+                                            all_images.append(str(ns_img))
+                                    if not ns_txt:
+                                        continue
+                                    if ns_sec and ns_sec != ns_txt:
+                                        sib_lines.append(f"[{ns_sec}]\n{ns_txt}")
+                                    else:
+                                        sib_lines.append(ns_txt)
+                                    running_combined_lower = "\n".join(sib_lines).lower()
+                        page_context_cache[cache_key] = "\n".join(sib_lines)[:3800]
+                    except Exception:
+                        page_context_cache[cache_key] = ""
+                raw_parent = page_context_cache[cache_key]
+
+            # If the page contains a vector-drawn circuit/hydraulic schematic (e.g. FIG-0068 / FIG-0243)
+            # and no raster image URI was stored yet, synthesize and store the SVG schematic on the fly.
+            if not img_uris and (raw_parent or raw_text):
+                from app.services.ingestion.schematic_svg import ensure_schematic_uri_in_store
+
+                svg_uri = ensure_schematic_uri_in_store(
+                    raw_parent or raw_text,
+                    asset_store=self._ingestion.asset_store,
+                    tenant_id=clean_tenant,
+                    application_id=clean_app,
+                    document_id=str(payload.get("document_id", "")),
+                    page=page_no if isinstance(page_no, int) else None,
+                )
+                if svg_uri:
+                    img_uris.append(svg_uri)
+                    if svg_uri not in all_images:
+                        all_images.append(svg_uri)
+
             citations.append(
                 RetrievedChunk(
                     citation_index=idx,
                     document_id=str(payload.get("document_id", "")),
-                    doc_id=str(payload.get("doc_id", "")),
+                    doc_id=doc_ver_id,
                     source=str(payload.get("source", "")),
                     chunk_index=int(payload.get("chunk_index", 0)),
                     score=round(float(score), 4),
-                    text=str(payload.get("text", "")),
+                    vss_score=round(float(vss_sc), 4),
+                    semantic_boost=round(float(sem_b), 4),
+                    facet_boost=round(float(fac_b), 4),
+                    text=raw_text,
                     is_linked_document=is_linked,
+                    heading=str(payload.get("heading", "")),
                     section=str(payload.get("section", "")),
+                    subsection=str(payload.get("subsection", "")),
                     heading_path=[str(x) for x in (payload.get("heading_path") or [])],
-                    page=payload.get("page"),
+                    page=page_no,
                     image_uris=img_uris,
                     chunking_strategy=str(payload.get("chunking_strategy", "")),
+                    chunking_sub_strategy=str(payload.get("chunking_sub_strategy", "")),
+                    chunk_type=str(payload.get("chunk_type", "")),
+                    entity_key=str(payload.get("entity_key", "")),
+                    table_columns=[str(x) for x in (payload.get("table_columns") or [])],
+                    row_count=int(payload.get("row_count") or 0),
+                    parent_chunk_id=str(payload.get("parent_chunk_id", ""))
+                    or (f"page-{page_no}" if (raw_parent and isinstance(page_no, int)) else ""),
+                    parent_text=raw_parent,
+                    contextual_header=str(payload.get("contextual_header", "")),
+                    layout_type=str(payload.get("layout_type", "")),
                     taxonomy=chunk_tax,
                     metadata={
                         k: v
@@ -391,8 +743,35 @@ class RagQueryService:
                 )
             )
 
-        answer_text = self._generator.generate(clean_query, citations)
+        try:
+            answer_text = self._generator.generate(clean_query, citations, tenant_id=clean_tenant)  # type: ignore[call-arg]
+        except TypeError:
+            answer_text = self._generator.generate(clean_query, citations)
+        # If the LLM returned NO_ANSWER_MESSAGE even though high-confidence matching chunks were retrieved
+        # (e.g. when the user pasted a section heading title rather than a full question sentence),
+        # fall back to ExtractiveAnswerGenerator so the retrieved context is always presented with citations.
+        if answer_text.strip() == NO_ANSWER_MESSAGE and citations:
+            best_chunk = citations[0]
+            if best_chunk.semantic_boost > 0 or best_chunk.score >= 0.75:
+                if best_chunk.parent_text:
+                    snippet = best_chunk.parent_text.strip()
+                    if len(snippet) > 900:
+                        snippet = snippet[:897].rstrip() + "..."
+                    answer_text = f"({best_chunk.section}, Page {best_chunk.page or '-'}) {snippet} [1]"
+                else:
+                    answer_text = ExtractiveAnswerGenerator().generate(clean_query, citations)
         grounded = answer_text.strip() != NO_ANSWER_MESSAGE
+        # Scope top-level answer images to those actually cited in the answer (or citation [1] + any linked docs)
+        # so images from lower-ranked unreferenced pages do not clutter the answer gallery.
+        cited_indices = {
+            int(m) for m in re.findall(r"\[(\d+)\]", answer_text) if m.isdigit()
+        }
+        scoped_images: list[str] = []
+        for cit in citations:
+            if cit.citation_index == 1 or cit.is_linked_document or cit.citation_index in cited_indices:
+                for u in cit.image_uris:
+                    if u not in scoped_images:
+                        scoped_images.append(u)
         return RagAnswer(
             tenant_id=clean_tenant,
             application_id=clean_app,
@@ -401,7 +780,8 @@ class RagQueryService:
             grounded=grounded,
             citations=citations,
             linked_documents_included=expanded_doc_ids,
-            images=all_images,
+            images=scoped_images or all_images,
+            vector_db_collection=tenant_vec_collection,
         )
 
     def stream_query(
@@ -461,13 +841,11 @@ def create_rag_query_service(settings: Settings | None = None) -> RagQueryServic
     resolved = settings or get_settings()
     ingestion = get_ingestion_service()
     generator: AnswerGenerator
-    if (
-        resolved.llm_provider.strip().lower() in {"vertex", "vertex_ai", "gcp"}
-        and resolved.embedding_provider.strip().lower() in {"vertex", "vertex_ai", "gcp"}
-    ):
+    if resolved.llm_provider.strip().lower() in {"vertex", "vertex_ai", "gcp"}:
         generator = VertexGeminiAnswerGenerator(
             project_id=resolved.gcp_project_id,
             region=resolved.gcp_region,
+            model=resolved.llm_model,
             credentials_getter=get_gcp_credentials,
         )
     else:

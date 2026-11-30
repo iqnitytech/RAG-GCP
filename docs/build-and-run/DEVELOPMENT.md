@@ -21,6 +21,10 @@ The backend selects its dotenv file based on `APP_ENV` (see `backend/app/core/co
 - `APP_ENV=prod` or `production` -> loads `backend/.env.production`
 - Real environment variables (for example, Cloud Run secrets mounted from Secret Manager) always override values in dotenv files.
 
+`CORS_ALLOWED_ORIGINS` is a comma-separated list of exact frontend origins. In development,
+the backend defaults to `http://localhost:5173` and `http://127.0.0.1:5173` for the Admin
+Portal. Set this variable to the deployed portal origin(s) in production; do not use `*`.
+
 ### Setting up `.env.local`
 ```powershell
 cd backend

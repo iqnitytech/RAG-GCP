@@ -54,14 +54,41 @@ class ApplicationCreateRequest(BaseModel):
 
 
 class ApplicationConfigUpdateRequest(BaseModel):
-    """Update chunking, retrieval, or taxonomy facets for an application."""
+    """Update chunking, retrieval, skills, allowed types, or taxonomy facets for an application."""
 
     name: str | None = None
+    tenant_name: str | None = None
     description: str | None = None
+    skills: list[str] | None = None
+    allowed_types: list[str] | None = None
     chunking: dict[str, Any] | None = None
     retrieval: dict[str, Any] | None = None
     auto_extraction: dict[str, Any] | None = None
     facets: list[dict[str, Any]] | None = None
+
+
+class TenantConfigUpdateRequest(BaseModel):
+    """Create or update tenant configuration (``tenant_name``, ``skills``, ``allowed_types``)."""
+
+    tenant_name: str | None = Field(default=None, description="Display name of the tenant")
+    description: str | None = Field(default=None, description="Optional tenant description")
+    skills: list[str] | None = Field(
+        default=None,
+        description="Skills catalog for this tenant (used for facet tagging and auto-detection)",
+    )
+    allowed_types: list[str] | None = Field(
+        default=None,
+        description="Allowed file extensions for uploads & ingestion (e.g. ['.pdf', '.docx', '.txt'])",
+    )
+
+
+class TenantConfigResponse(BaseModel):
+    tenant_id: str
+    tenant_name: str
+    description: str = ""
+    skills: list[str]
+    allowed_types: list[str]
+    vector_db_collection: str = ""
 
 
 class ApplicationInfoResponse(BaseModel):

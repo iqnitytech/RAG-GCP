@@ -61,18 +61,34 @@ class RagCitationResponse(BaseModel):
     source: str
     chunk_index: int
     score: float
+    vss_score: float = 0.0
+    semantic_boost: float = 0.0
+    facet_boost: float = 0.0
     text: str
     is_linked_document: bool = False
+    heading: str = ""
     section: str = ""
+    subsection: str = ""
     heading_path: list[str] = Field(default_factory=list)
     page: int | None = None
     image_uris: list[str] = Field(default_factory=list)
     chunking_strategy: str = ""
+    chunking_sub_strategy: str = ""
+    chunk_type: str = ""
+    entity_key: str = ""
+    table_columns: list[str] = Field(default_factory=list)
+    row_count: int = 0
+    parent_chunk_id: str = ""
+    parent_text: str = ""
+    contextual_header: str = ""
+    layout_type: str = ""
     taxonomy: dict[str, Any] = Field(default_factory=dict)
 
 
 class RagQueryResponse(BaseModel):
     tenant_id: str = "default"
+    vector_db_collection: str = ""
+    retrieval_strategy: str = "hybrid_vss_cosine_semantic_rerank"
     application_id: str
     query: str
     answer: str

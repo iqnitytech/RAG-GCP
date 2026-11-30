@@ -1,4 +1,4 @@
-"""Structured document model produced by the structure-aware parsers."""
+"""Structured and unstructured document model produced by the adaptive parsers."""
 
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ class Section:
     text: str
     page: int | None = None
     image_indexes: list[int] = field(default_factory=list)
+    chunk_type: str = "section"  # "table_summary" | "entity_group" | "section" | "page_layout"
+    entity_key: str = ""
+    table_columns: list[str] = field(default_factory=list)
+    row_count: int = 0
+    layout_type: str = ""  # "tabular" | "hierarchical_heading" | "page_block" | "prose"
 
 
 @dataclass
@@ -34,6 +39,7 @@ class ParsedDocument:
     images: list[ImageAsset] = field(default_factory=list)
     structured: bool = False
     source_format: str = ""
+    is_tabular_or_entity: bool = False
 
     def full_text(self) -> str:
         parts = []

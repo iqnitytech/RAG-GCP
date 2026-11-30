@@ -1,6 +1,6 @@
 # Phase 1: Local Run & End-to-End Verification Guide
 
-**Parent Index:** [phase1.md](./phase1.md)
+**Parent Index:** [phase1.md](../phase1.md)
 
 ---
 
@@ -10,7 +10,7 @@ From PowerShell in the repository root (`c:\Ramendra\AI-Learning\IqnityTech\RAG-
 
 ```powershell
 # 1. Activate the virtual environment
-.\environemnt\Scripts\Activate.ps1
+.\environment\Scripts\Activate.ps1
 
 # 2. Install the vendored rag-platform-sdk wheel and backend dependencies
 python -m pip install -r backend\requirements.txt

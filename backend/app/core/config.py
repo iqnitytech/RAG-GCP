@@ -50,6 +50,10 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("DEBUG", "debug"),
     )
+    cors_allowed_origins: str = Field(
+        default="",
+        validation_alias=AliasChoices("CORS_ALLOWED_ORIGINS", "cors_allowed_origins"),
+    )
 
     # GCP
     gcp_project_id: str = Field(
@@ -120,6 +124,10 @@ class Settings(BaseSettings):
         default="vertex_ai",
         validation_alias=AliasChoices("LLM_PROVIDER", "llm_provider"),
     )
+    llm_model: str = Field(
+        default="gemini-3.5-flash-lite",
+        validation_alias=AliasChoices("LLM_MODEL", "llm_model"),
+    )
 
     # Vector database
     qdrant_url: str = Field(
@@ -159,7 +167,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OCR_PROVIDER", "ocr_provider"),
     )
     ocr_model: str = Field(
-        default="gemini-2.0-flash",
+        default="gemini-3.5-flash-lite",
         validation_alias=AliasChoices("OCR_MODEL", "ocr_model"),
     )
     chunk_size: int = Field(
@@ -193,6 +201,92 @@ class Settings(BaseSettings):
     ingestion_state_db_path: str = Field(
         default="./.data_lake/ingestion_state.sqlite3",
         validation_alias=AliasChoices("INGESTION_STATE_DB_PATH", "ingestion_state_db_path"),
+    )
+
+    # Per-tenant isolated Vector DB collections & optional per-tenant Qdrant DB URLs / API keys
+    technical_vector_collection: str = Field(
+        default="rag_chunks_technical",
+        validation_alias=AliasChoices(
+            "TECHNICAL_VECTOR_COLLECTION",
+            "TECHNICAL_QDRANT_COLLECTION",
+            "technical_vector_collection",
+        ),
+    )
+    sales_vector_collection: str = Field(
+        default="rag_chunks_sales",
+        validation_alias=AliasChoices(
+            "SALES_VECTOR_COLLECTION",
+            "SALES_QDRANT_COLLECTION",
+            "sales_vector_collection",
+        ),
+    )
+    product_vector_collection: str = Field(
+        default="rag_chunks_product",
+        validation_alias=AliasChoices(
+            "PRODUCT_VECTOR_COLLECTION",
+            "PRODUCT_QDRANT_COLLECTION",
+            "product_vector_collection",
+        ),
+    )
+    default_vector_collection: str = Field(
+        default="rag_chunks_default",
+        validation_alias=AliasChoices(
+            "DEFAULT_VECTOR_COLLECTION",
+            "DEFAULT_QDRANT_COLLECTION",
+            "default_vector_collection",
+        ),
+    )
+    tenant_vector_collections: str = Field(
+        default="technical=rag_chunks_technical,sales=rag_chunks_sales,product=rag_chunks_product,default=rag_chunks_default",
+        validation_alias=AliasChoices("TENANT_VECTOR_COLLECTIONS", "tenant_vector_collections"),
+    )
+
+    # Dedicated Qdrant DB URL & API Key per tenant (falls back to global QDRANT_URL / QDRANT_API_KEY)
+    technical_qdrant_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("TECHNICAL_QDRANT_URL", "technical_qdrant_url"),
+    )
+    technical_qdrant_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("TECHNICAL_QDRANT_API_KEY", "technical_qdrant_api_key"),
+    )
+    sales_qdrant_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("SALES_QDRANT_URL", "sales_qdrant_url"),
+    )
+    sales_qdrant_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("SALES_QDRANT_API_KEY", "sales_qdrant_api_key"),
+    )
+    product_qdrant_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("PRODUCT_QDRANT_URL", "product_qdrant_url"),
+    )
+    product_qdrant_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("PRODUCT_QDRANT_API_KEY", "product_qdrant_api_key"),
+    )
+
+    # Local on-disk Qdrant-compatible database paths per tenant (when QDRANT_LOCAL_PATH is set or Qdrant HTTP server is offline)
+    qdrant_local_path: str = Field(
+        default="./.qdrant_db",
+        validation_alias=AliasChoices("QDRANT_LOCAL_PATH", "qdrant_local_path"),
+    )
+    technical_qdrant_db_path: str = Field(
+        default="./.qdrant_db/technical.sqlite3",
+        validation_alias=AliasChoices("TECHNICAL_QDRANT_DB_PATH", "technical_qdrant_db_path"),
+    )
+    sales_qdrant_db_path: str = Field(
+        default="./.qdrant_db/sales.sqlite3",
+        validation_alias=AliasChoices("SALES_QDRANT_DB_PATH", "sales_qdrant_db_path"),
+    )
+    product_qdrant_db_path: str = Field(
+        default="./.qdrant_db/product.sqlite3",
+        validation_alias=AliasChoices("PRODUCT_QDRANT_DB_PATH", "product_qdrant_db_path"),
+    )
+    default_qdrant_db_path: str = Field(
+        default="./.qdrant_db/default.sqlite3",
+        validation_alias=AliasChoices("DEFAULT_QDRANT_DB_PATH", "default_qdrant_db_path"),
     )
 
     # Multi-tenancy
@@ -279,6 +373,77 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in PRODUCTION_ENVS
+
+    def resolved_cors_allowed_origins(self) -> list[str]:
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in self.cors_allowed_origins.split(",")
+            if origin.strip()
+        ]
+        if not origins and not self.is_production:
+            return ["http://localhost:5173", "http://127.0.0.1:5173"]
+        return origins
+
+    def resolved_tenant_vector_collections(self) -> dict[str, str]:
+        """Return the ``tenant_id -> vector_db_collection`` mapping configured in the env file."""
+        mapping: dict[str, str] = {
+            "technical": self.technical_vector_collection.strip() or "rag_chunks_technical",
+            "sales": self.sales_vector_collection.strip() or "rag_chunks_sales",
+            "product": self.product_vector_collection.strip() or "rag_chunks_product",
+            "default": self.default_vector_collection.strip() or "rag_chunks_default",
+        }
+        for pair in (self.tenant_vector_collections or "").split(","):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                if k.strip() and v.strip():
+                    mapping[k.strip().lower()] = v.strip()
+        return mapping
+
+    def vector_collection_for_tenant(self, tenant_id: str) -> str:
+        """Return the dedicated vector database collection name for ``tenant_id``."""
+        clean = (tenant_id or "default").strip().lower()
+        mapping = self.resolved_tenant_vector_collections()
+        if clean in mapping:
+            return mapping[clean]
+        safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in clean)
+        return f"rag_chunks_{safe}"
+
+    def qdrant_url_for_tenant(self, tenant_id: str) -> str:
+        """Return the Qdrant DB URL for ``tenant_id`` (per-tenant override or global ``QDRANT_URL``)."""
+        clean = (tenant_id or "default").strip().lower()
+        per_tenant = {
+            "technical": self.technical_qdrant_url.strip(),
+            "sales": self.sales_qdrant_url.strip(),
+            "product": self.product_qdrant_url.strip(),
+        }
+        return per_tenant.get(clean) or self.qdrant_url.strip()
+
+    def qdrant_api_key_for_tenant(self, tenant_id: str) -> str:
+        """Return the Qdrant API key for ``tenant_id`` (per-tenant override or global ``QDRANT_API_KEY``)."""
+        clean = (tenant_id or "default").strip().lower()
+        per_tenant = {
+            "technical": self.technical_qdrant_api_key.get_secret_value().strip(),
+            "sales": self.sales_qdrant_api_key.get_secret_value().strip(),
+            "product": self.product_qdrant_api_key.get_secret_value().strip(),
+        }
+        return per_tenant.get(clean) or self.qdrant_api_key.get_secret_value().strip()
+
+    def qdrant_db_path_for_tenant(self, tenant_id: str) -> Path:
+        """Return the on-disk local Qdrant database file path for ``tenant_id``."""
+        clean = (tenant_id or "default").strip().lower()
+        per_tenant = {
+            "technical": self.technical_qdrant_db_path.strip(),
+            "sales": self.sales_qdrant_db_path.strip(),
+            "product": self.product_qdrant_db_path.strip(),
+            "default": self.default_qdrant_db_path.strip(),
+        }
+        raw = per_tenant.get(clean)
+        if not raw:
+            base = Path(self.qdrant_local_path.strip() or "./.qdrant_db")
+            safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in clean)
+            raw = str(base / f"{safe}.sqlite3")
+        p = Path(raw)
+        return p if p.is_absolute() else (BACKEND_ROOT / p).resolve()
 
     @model_validator(mode="after")
     def _validate_production(self) -> "Settings":

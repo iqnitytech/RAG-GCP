@@ -1,11 +1,50 @@
 {
-  "schema_version": "1.0",
-  "description": "Per-application configurable chunking, embedding, and taxonomy facet parameters for Enterprise RAG.",
+  "schema_version": "1.2",
+  "description": "Multi-tenant and per-application Enterprise RAG configuration: Technical, Sales, and Product tenants with skills catalog, allowed file types, structure-aware vs recursive-overlap chunking, and taxonomy facets.",
   "defaults": {
+    "tenant_name": "Technical",
+    "skills": [
+      "general",
+      "troubleshooting",
+      "configuration",
+      "installation",
+      "billing",
+      "pricing",
+      "security",
+      "compliance",
+      "api-integration"
+    ],
+    "allowed_types": [
+      ".pdf",
+      ".docx",
+      ".pptx",
+      ".xlsx",
+      ".csv",
+      ".tsv",
+      ".txt",
+      ".md",
+      ".markdown",
+      ".html",
+      ".htm",
+      ".json",
+      ".jsonl",
+      ".ndjson",
+      ".xml",
+      ".eml",
+      ".rtf",
+      ".log",
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".webp",
+      ".gif"
+    ],
     "chunking": {
       "chunk_size": 1000,
       "chunk_overlap": 200,
-      "prepend_taxonomy_header_for_embedding": false
+      "prepend_taxonomy_header_for_embedding": false,
+      "structured_strategy": "entity_centric_grouped_and_table_summary_indexing",
+      "unstructured_strategy": "layout_page_hierarchical_parent_child_contextual_recursive"
     },
     "retrieval": {
       "top_k": 5,
@@ -19,7 +58,8 @@
     "auto_extraction": {
       "detect_language_from_content": true,
       "extract_facets_from_folder_path": true,
-      "extract_facets_from_document_headers": true
+      "extract_facets_from_document_headers": true,
+      "auto_detect_skills_from_content": true
     },
     "facets": [
       {
@@ -79,15 +119,173 @@
       }
     ]
   },
+  "tenants": {
+    "technical": {
+      "tenant_id": "technical",
+      "tenant_name": "Technical",
+      "description": "Engineering, Field Service, Diagnostics, Architecture, and Technical Support tenant.",
+      "skills": [
+        "troubleshooting",
+        "installation",
+        "calibration",
+        "hydraulic-repair",
+        "electrical",
+        "plc-programming",
+        "firmware-upgrade",
+        "safety-inspection",
+        "root-cause-analysis",
+        "cloud-architecture",
+        "api-integration",
+        "sla-escalation"
+      ],
+      "allowed_types": [
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".csv",
+        ".tsv",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".html",
+        ".json",
+        ".jsonl",
+        ".xml",
+        ".log",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    "sales": {
+      "tenant_id": "sales",
+      "tenant_name": "Sales",
+      "description": "Enterprise Sales, CPQ Pricing, Deal Desk, Discount Approvals, and Contract Management tenant.",
+      "skills": [
+        "pricing",
+        "quoting",
+        "discount-approval",
+        "contract-review",
+        "margin-analysis",
+        "enterprise-licensing",
+        "rfp-response",
+        "roi-calculation",
+        "competitor-battlecard",
+        "renewal-negotiation"
+      ],
+      "allowed_types": [
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".csv",
+        ".txt",
+        ".md",
+        ".html",
+        ".eml",
+        ".png",
+        ".jpg",
+        ".jpeg"
+      ]
+    },
+    "product": {
+      "tenant_id": "product",
+      "tenant_name": "Product",
+      "description": "Product Management, Hardware/Software Datasheets, Series/Model Specifications, Roadmaps, and Compliance tenant.",
+      "skills": [
+        "product-specs",
+        "roadmap-planning",
+        "bundle-configuration",
+        "feature-matrix",
+        "release-notes",
+        "bom-management",
+        "compliance-certification",
+        "packaging-standards",
+        "lifecycle-management"
+      ],
+      "allowed_types": [
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".csv",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".html",
+        ".json",
+        ".xml",
+        ".png",
+        ".jpg",
+        ".jpeg"
+      ]
+    },
+    "default": {
+      "tenant_id": "default",
+      "tenant_name": "Default Enterprise Tenant",
+      "description": "Default fallback enterprise tenant with full multi-format document support.",
+      "skills": [
+        "general",
+        "troubleshooting",
+        "configuration",
+        "installation",
+        "billing",
+        "pricing",
+        "discount-approval",
+        "contract-review",
+        "product-specs",
+        "security",
+        "compliance",
+        "api-integration"
+      ],
+      "allowed_types": [
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".csv",
+        ".tsv",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".html",
+        ".htm",
+        ".json",
+        ".jsonl",
+        ".ndjson",
+        ".xml",
+        ".eml",
+        ".rtf",
+        ".log",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif"
+      ]
+    }
+  },
   "applications": {
     "CPQ": {
       "application_id": "CPQ",
       "name": "Configure, Price, Quote",
-      "description": "Pricing rules, product catalogs, discounting matrices, and quote templates partitioned by language, brand, series, and model.",
+      "description": "Pricing rules, product catalogs, discounting matrices, and quote templates partitioned by language, brand, series, model, and skills.",
+      "skills": [
+        "pricing",
+        "quoting",
+        "discount-approval",
+        "contract-review",
+        "bundle-configuration",
+        "margin-analysis"
+      ],
       "chunking": {
         "chunk_size": 900,
         "chunk_overlap": 150,
-        "prepend_taxonomy_header_for_embedding": false
+        "prepend_taxonomy_header_for_embedding": false,
+        "structured_strategy": "entity_centric_grouped_and_table_summary_indexing",
+        "unstructured_strategy": "layout_page_hierarchical_parent_child_contextual_recursive"
       },
       "retrieval": {
         "top_k": 5,
@@ -97,73 +295,27 @@
         "include_wildcard_documents": true,
         "wildcard_token": "*",
         "facet_match_boost": 0.15
-      },
-      "facets": [
-        {
-          "key": "language",
-          "label": "Language",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "en",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "allowed_values": ["en", "es", "de", "fr", "hi", "ja", "pt", "zh", "*"]
-        },
-        {
-          "key": "brand",
-          "label": "Brand",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 0
-        },
-        {
-          "key": "series",
-          "label": "Product Series",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 1
-        },
-        {
-          "key": "model",
-          "label": "Product Model",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 2
-        },
-        {
-          "key": "technical_skills",
-          "label": "Technical Skills / Domain",
-          "type": "keyword_list",
-          "indexed": true,
-          "required": false,
-          "default": [],
-          "normalize": "lowercase",
-          "wildcard_enabled": false,
-          "match_mode": "any"
-        }
-      ]
+      }
     },
     "CustomerExperience": {
       "application_id": "CustomerExperience",
       "name": "Customer Experience & Technical Support",
       "description": "Troubleshooting manuals, SLAs, field service playbooks, and onboarding guides partitioned by language, brand, series, model, and technical skills.",
+      "skills": [
+        "troubleshooting",
+        "installation",
+        "calibration",
+        "hydraulic-repair",
+        "electrical",
+        "firmware-upgrade",
+        "sla-escalation"
+      ],
       "chunking": {
         "chunk_size": 1000,
         "chunk_overlap": 200,
-        "prepend_taxonomy_header_for_embedding": false
+        "prepend_taxonomy_header_for_embedding": false,
+        "structured_strategy": "headings_sections_subsections",
+        "unstructured_strategy": "recursive_overlap"
       },
       "retrieval": {
         "top_k": 5,
@@ -173,64 +325,7 @@
         "include_wildcard_documents": true,
         "wildcard_token": "*",
         "facet_match_boost": 0.15
-      },
-      "facets": [
-        {
-          "key": "language",
-          "label": "Language",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "en",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "allowed_values": ["en", "es", "de", "fr", "hi", "ja", "pt", "zh", "*"]
-        },
-        {
-          "key": "brand",
-          "label": "Brand",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 0
-        },
-        {
-          "key": "series",
-          "label": "Equipment Series",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 1
-        },
-        {
-          "key": "model",
-          "label": "Equipment Model",
-          "type": "keyword",
-          "indexed": true,
-          "required": false,
-          "default": "*",
-          "normalize": "lowercase",
-          "wildcard_enabled": true,
-          "path_segment_index": 2
-        },
-        {
-          "key": "technical_skills",
-          "label": "Required Technical Skills",
-          "type": "keyword_list",
-          "indexed": true,
-          "required": false,
-          "default": [],
-          "normalize": "lowercase",
-          "wildcard_enabled": false,
-          "match_mode": "any"
-        }
-      ]
+      }
     }
   }
 }

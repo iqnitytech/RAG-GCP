@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
 from sdk import __version__ as sdk_version
 from sdk import create_base_app, require_sdk_version
 
@@ -67,6 +68,12 @@ def create_app() -> FastAPI:
         route_body_limits={"/documents/upload": MAX_REQUEST_SIZE},
         require_content_length_paths=("/documents/upload",),
         max_body_bytes_message="Maximum file size is 10 MB",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.resolved_cors_allowed_origins(),
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-API-Key", "X-Tenant-ID"],
     )
 
     @app.get("/")

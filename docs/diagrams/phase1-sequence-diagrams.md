@@ -1,6 +1,6 @@
 # Phase 1: Sequence Diagrams
 
-**Parent Index:** [phase1.md](./phase1.md)
+**Parent Index:** [phase1.md](../phase1.md)
 
 ---
 
@@ -12,13 +12,13 @@ sequenceDiagram
     actor Producer as Admin Portal / API Caller
     participant API as FastAPI Ingestion Router<br/>(/ingestion/shared-paths)
     participant Worker as BackgroundTasks<br/>(run_ingestion_job)
-    participant Scanner as FolderScanner<br/>(Filesystem / GCS / EDH SDK)
+    participant Scanner as FolderScanner<br/>(Filesystem / GCS)
     participant Parser as Parser & VertexGeminiOcr
     participant Embed as VertexEmbedder / HashEmbedder
-    participant Qdrant as QdrantVectorStore
+    participant VectorDB as Tenant-Routed Vector Store
     participant DB as SqliteIngestionStateStore (WAL)
 
-    Producer->>API: POST /ingestion/shared-paths<br/>{application_id: "CPQ", provider: "filesystem", shared_paths: ["cpq/2026"]}
+    Producer->>API: POST /ingestion/shared-paths<br/>{application_id: "CPQ", provider: "filesystem", shared_paths: ["cpq/2026"]}<br/>X-Tenant-ID: technical
     API->>DB: register_application("CPQ") & save IngestionJob (status="pending")
     API->>Worker: Schedule run_ingestion_job(job, request)
     API-->>Producer: HTTP 202 Accepted {job_id, application_id: "CPQ", status: "pending"}
@@ -39,7 +39,7 @@ sequenceDiagram
             Embed-->>Worker: Vector embeddings
             Worker->>DB: linked_ids(document_id)
             DB-->>Worker: Existing linked_document_ids
-            Worker->>Qdrant: ensure_collection() & upsert(points)
+            Worker->>VectorDB: ensure_collection() & upsert(points)
             Worker->>DB: register(DocumentRecord)
         end
         Worker->>DB: record_result(job) -> files_processed += 1, files_succeeded += 1
@@ -97,7 +97,7 @@ sequenceDiagram
     participant API as FastAPI Ingestion Router<br/>(/ingestion/documents/*)
     participant Svc as IngestionService
     participant DB as SqliteIngestionStateStore (WAL)
-    participant Qdrant as QdrantVectorStore
+    participant VectorDB as Tenant-Routed Vector Store
 
     Admin->>UI: Select Application "CPQ"
     UI->>API: GET /ingestion/documents?application_id=CPQ
@@ -109,12 +109,12 @@ sequenceDiagram
     UI->>API: POST /ingestion/documents/docA/links<br/>{target_document_id: "docB", relation_type: "depends_on", created_by: "admin@company.com"}
     API->>Svc: link_documents("docA", "docB", "depends_on", "admin@company.com")
     Svc->>DB: add_link("docA", "docB", "depends_on")
-    Note over DB: 1. Verify docA & docB exist<br/>2. Verify docA.application_id == docB.application_id ("CPQ")<br/>3. Reject self-link & duplicate link<br/>4. Run directed graph traversal (_reaches) to block cycles
+    Note over DB: 1. Verify docA & docB exist in the active tenant<br/>2. Verify same application_id ("CPQ")<br/>3. Reject self-link & duplicate link<br/>4. Run directed graph traversal (_reaches) to block cycles
     DB-->>Svc: Created DocumentLink (link_id)
 
     Svc->>DB: linked_ids("docA") & linked_ids("docB")
-    Svc->>Qdrant: set_links("docA", ["docB"]) (POST /collections/{col}/points/payload)
-    Svc->>Qdrant: set_links("docB", ["docA"]) (POST /collections/{col}/points/payload)
+    Svc->>VectorDB: set_links("docA", ["docB"])
+    Svc->>VectorDB: set_links("docB", ["docA"])
     Svc-->>API: DocumentLink
     API-->>UI: HTTP 201 Created {link_id, application_id: "CPQ", source_document_id: "docA", target_document_id: "docB"}
 ```

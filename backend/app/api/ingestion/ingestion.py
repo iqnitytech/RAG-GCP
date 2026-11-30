@@ -6,9 +6,10 @@ import logging
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from sdk.errors import NotFoundError
+from fastapi.responses import Response
+from sdk.errors import BadRequestError, NotFoundError
 
 from app.core.security import rate_limit, require_api_key
 from app.core.tenancy import DEFAULT_TENANT_ID, get_tenant_id
@@ -33,6 +34,8 @@ from app.models.request.ingestion import (
     PubSubPublishResponse,
     PubSubPushEnvelopeRequest,
     SharedPathIngestionRequest,
+    TenantConfigResponse,
+    TenantConfigUpdateRequest,
     UpdateDocumentTaxonomyRequest,
 )
 from app.services.ingestion.event_listener import IngestionEvent
@@ -136,6 +139,159 @@ async def run_ingestion_job(
         )
 
 
+# ------------------------------------------------------------------ Tenants, Skills & Allowed Types Config
+@router.get("/tenants", response_model=list[TenantConfigResponse])
+async def list_tenants_config(
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> list[TenantConfigResponse]:
+    """List all configured tenants with their ``tenant_id``, ``tenant_name``, ``skills``, and ``allowed_types``."""
+    return [
+        TenantConfigResponse(**t.to_dict())
+        for t in service.app_configs.list_tenants()
+    ]
+
+
+@router.get("/assets", summary="Retrieve a tenant-scoped ingested image")
+async def get_ingested_asset(
+    uri: str = Query(..., min_length=1, max_length=2048),
+    application_id: str = Query(...),
+    tenant_id: str = Depends(get_tenant_id),
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> Response:
+    clean_app = validate_application_id(application_id)
+    content, mime_type = await run_in_threadpool(
+        service.asset_store.get,
+        uri=uri,
+        tenant_id=tenant_id,
+        application_id=clean_app,
+    )
+    if not mime_type.startswith("image/"):
+        raise NotFoundError("Asset not found")
+    return Response(
+        content=content,
+        media_type=mime_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/tenants/config", response_model=TenantConfigResponse)
+async def get_active_tenant_config(
+    tenant_id: str = Depends(get_tenant_id),
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> TenantConfigResponse:
+    """Return ``tenant_id``, ``tenant_name``, ``skills``, and ``allowed_types`` for the active ``X-Tenant-ID``."""
+    cfg = service.app_configs.get_tenant_config(tenant_id)
+    return TenantConfigResponse(**cfg.to_dict())
+
+
+@router.get("/tenants/{target_tenant_id}/config", response_model=TenantConfigResponse)
+async def get_tenant_config_by_id(
+    target_tenant_id: str,
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> TenantConfigResponse:
+    """Return ``tenant_id``, ``tenant_name``, ``skills``, and ``allowed_types`` for a specific ``target_tenant_id``."""
+    from app.core.tenancy import validate_tenant_id
+
+    clean_tid = validate_tenant_id(target_tenant_id)
+    cfg = service.app_configs.get_tenant_config(clean_tid)
+    return TenantConfigResponse(**cfg.to_dict())
+
+
+@router.put("/tenants/{target_tenant_id}/config", response_model=TenantConfigResponse)
+async def update_tenant_config_by_id(
+    target_tenant_id: str,
+    request: TenantConfigUpdateRequest,
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> TenantConfigResponse:
+    """Create or update ``tenant_name``, ``skills``, and ``allowed_types`` for ``target_tenant_id``."""
+    from app.core.tenancy import validate_tenant_id
+
+    clean_tid = validate_tenant_id(target_tenant_id)
+    payload = {k: v for k, v in request.model_dump().items() if v is not None}
+    cfg = service.app_configs.set_tenant_override(clean_tid, payload)
+    return TenantConfigResponse(**cfg.to_dict())
+
+
+# ------------------------------------------------------------------ Vector DB Inspector (Per-Tenant Chunks & Collection Stats)
+@router.get(
+    "/vector-db/inspect",
+    summary="Inspect the active tenant's dedicated Vector DB collection, total points, and stored vector chunks",
+)
+async def inspect_tenant_vector_db(
+    application_id: str | None = Query(
+        default=None,
+        description="Optional filter by application_id (e.g. CPQ, CustomerExperience)",
+    ),
+    limit: int = Query(default=50, ge=1, le=500),
+    include_vectors: bool = Query(
+        default=False,
+        description="Include raw float embedding vector preview (first 8 dimensions)",
+    ),
+    tenant_id: str = Depends(get_tenant_id),
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> dict[str, Any]:
+    """Inspect stored vector chunks inside the active tenant's dedicated Qdrant / Vector DB."""
+    store = (
+        service._store.store_for_tenant(tenant_id)
+        if hasattr(service._store, "store_for_tenant")
+        else service._store
+    )
+    collection_name = (
+        service._store.collection_for_tenant(tenant_id)
+        if hasattr(service._store, "collection_for_tenant")
+        else getattr(store, "collection", f"rag_chunks_{tenant_id}")
+    )
+    db_path = str(getattr(store, "db_path", "")) if hasattr(store, "db_path") else ""
+    pts_dict = getattr(store, "_points", {}) or {}
+    all_points = list(pts_dict.values())
+    filtered = [
+        p
+        for p in all_points
+        if (not application_id or p.payload.get("application_id") == application_id)
+    ]
+    items: list[dict[str, Any]] = []
+    for pt in filtered[:limit]:
+        entry: dict[str, Any] = {
+            "point_id": pt.id,
+            "vector_dimensions": len(pt.vector),
+            "tenant_id": pt.payload.get("tenant_id", tenant_id),
+            "application_id": pt.payload.get("application_id", ""),
+            "document_id": pt.payload.get("document_id", ""),
+            "source": pt.payload.get("source", ""),
+            "chunk_index": pt.payload.get("chunk_index", 0),
+            "chunk_type": pt.payload.get("chunk_type", "section"),
+            "chunking_strategy": pt.payload.get("chunking_strategy", ""),
+            "chunking_sub_strategy": pt.payload.get("chunking_sub_strategy", ""),
+            "heading": pt.payload.get("heading", ""),
+            "section": pt.payload.get("section", ""),
+            "subsection": pt.payload.get("subsection", ""),
+            "entity_key": pt.payload.get("entity_key", ""),
+            "table_columns": pt.payload.get("table_columns", []),
+            "row_count": pt.payload.get("row_count", 0),
+            "parent_chunk_id": pt.payload.get("parent_chunk_id", ""),
+            "contextual_header": pt.payload.get("contextual_header", ""),
+            "layout_type": pt.payload.get("layout_type", ""),
+            "image_uris": pt.payload.get("image_uris", []),
+            "text": pt.payload.get("text", ""),
+        }
+        if include_vectors:
+            entry["vector_preview_first_8"] = [round(v, 5) for v in pt.vector[:8]]
+        items.append(entry)
+
+    return {
+        "tenant_id": tenant_id,
+        "vector_store_type": type(store).__name__,
+        "vector_db_collection": collection_name,
+        "db_file_path": db_path,
+        "total_points_in_tenant_db": len(all_points),
+        "returned_points": len(items),
+        "points": items,
+    }
+
+
 # ------------------------------------------------------------------ Applications & Per-Application Config
 @router.get("/applications", response_model=list[ApplicationInfoResponse])
 async def list_applications(
@@ -212,6 +368,291 @@ async def update_application_config(
     if hasattr(service._store, "ensure_facet_indexes"):
         service._store.ensure_facet_indexes(cfg.facet_keys())
     return {"tenant_id": tenant_id, **cfg.to_dict()}
+
+
+# ------------------------------------------------------------------ Demo Seed (Technical, Sales, Product Tenants)
+@router.post(
+    "/demo/seed",
+    status_code=201,
+    summary="Seed Technical, Sales, and Product tenants with structured (DOCX+Image, Markdown, CSV) and unstructured demo documents & dependency links",
+)
+async def seed_demo_tenants(
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> dict[str, Any]:
+    """One-click demo preparation across the 3 Enterprise Tenants:
+    1. ``technical`` (Technical)
+    2. ``sales`` (Sales)
+    3. ``product`` (Product)
+    """
+    import io
+    import zipfile
+
+    def _seed_sync() -> dict[str, Any]:
+        summary: dict[str, Any] = {"tenants_seeded": []}
+
+        # ------------------------------------------------------------------ 1. TECHNICAL TENANT
+        # A. Structured DOCX with Heading1 -> Heading2 -> Heading3 + Embedded Original PNG Diagram
+        raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-technical-hydraulic-valve-schematic-v1"
+        docx_buf = io.BytesIO()
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        with zipfile.ZipFile(docx_buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                f'<w:document xmlns:w="{w_ns}" xmlns:r="{r_ns}" xmlns:a="{a_ns}">'
+                "<w:body>"
+                '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter 1: Hydraulic &amp; PLC Diagnostics</w:t></w:r></w:p>'
+                "<w:p><w:r><w:t>Standard field diagnostic procedures for Acme X500 industrial series.</w:t></w:r></w:p>"
+                '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Relief Valve Calibration</w:t></w:r></w:p>'
+                "<w:p><w:r><w:t>Perform hydraulic repair and calibration when line pressure fluctuates above threshold.</w:t></w:r></w:p>"
+                '<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t>1.1.1 Primary Pressure Relief Setting</w:t></w:r></w:p>'
+                "<w:p><w:r><w:t>Calibrate the X520-Pro primary hydraulic relief valve to 320 bar (+-2 bar) using the digital pressure manifold and verify PLC programming register 40012.</w:t></w:r>"
+                '<w:drawing><a:graphic><a:blip r:embed="rIdImg1"/></a:graphic></w:drawing></w:p>'
+                "</w:body></w:document>",
+            )
+            zf.writestr(
+                "word/_rels/document.xml.rels",
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/x520_valve_schematic.png"/>'
+                "</Relationships>",
+            )
+            zf.writestr("word/media/x520_valve_schematic.png", raw_png)
+
+        tech_doc1 = service.ingest_bytes(
+            docx_buf.getvalue(),
+            filename="acme/x500/x520-pro/x520_pro_service_manual.docx",
+            source="demo://technical/acme/x500/x520-pro/x520_pro_service_manual.docx",
+            application_id="CustomerExperience",
+            tenant_id="technical",
+        )
+
+        # B. Unstructured Field Service Log (linked to tech_doc1 via depends_on)
+        tech_log_bytes = (
+            "Field Service Escalation Log & Safety Lock-Out Tag-Out Notes:\n"
+            "Before performing any hydraulic repair or firmware upgrade on X500 Series equipment, "
+            "de-energize the 480V electrical bus, bleed residual accumulator pressure to 0 bar, "
+            "and attach physical safety inspection lock-out tags. For P1 SLA escalation, contact "
+            "Level-3 Engineering within 15 minutes."
+        ).encode("utf-8")
+        tech_doc2 = service.ingest_bytes(
+            tech_log_bytes,
+            filename="x500_safety_lockout_notes.txt",
+            source="demo://technical/acme/x500/x500_safety_lockout_notes.txt",
+            application_id="CustomerExperience",
+            tenant_id="technical",
+            taxonomy={"brand": "acme", "series": "x500", "model": "*"},
+        )
+        try:
+            service.link_documents(
+                tech_doc1.document_id,
+                tech_doc2.document_id,
+                "depends_on",
+                "demo-seeder",
+                tenant_id="technical",
+            )
+        except Exception:
+            pass
+
+        summary["tenants_seeded"].append(
+            {
+                "tenant_id": "technical",
+                "tenant_name": "Technical",
+                "application_id": "CustomerExperience",
+                "documents": [tech_doc1.document_id, tech_doc2.document_id],
+            }
+        )
+
+        # ------------------------------------------------------------------ 2. SALES TENANT
+        # A. Structured Markdown Pricing & Discount Matrix (Heading -> Section -> Sub-section)
+        sales_md = (
+            "# Enterprise CPQ Pricing & Discount Policy 2026\n"
+            "Global commercial pricing and quoting guidelines for Acme X500 Series.\n\n"
+            "## 1. Discount Approval Tiers\n"
+            "All commercial quotes must follow margin analysis and discount approval thresholds.\n\n"
+            "### 1.1 VP & Deal Desk Approval Rules\n"
+            "Standard sales rep discount authority is up to 15%. Discounts between 15% and 25% require "
+            "Regional Sales Director approval. Any enterprise deal discount above 25% requires VP of Sales "
+            "and Deal Desk margin analysis sign-off.\n\n"
+            "## 2. Enterprise Licensing & Bundle Quoting\n"
+            "### 2.1 Multi-Year Renewal Negotiation\n"
+            "Multi-year enterprise licensing agreements (3+ years) qualify for an automatic 8% loyalty "
+            "bundle discount and a 5% annual uplift cap."
+        ).encode("utf-8")
+        sales_doc1 = service.ingest_bytes(
+            sales_md,
+            filename="acme/x500/x520-pro/cpq_pricing_discount_policy.md",
+            source="demo://sales/acme/x500/x520-pro/cpq_pricing_discount_policy.md",
+            application_id="CPQ",
+            tenant_id="sales",
+        )
+
+        # B. Structured Master Services Agreement Appendix (linked to sales_doc1 via amends)
+        sales_msa_md = (
+            "# Master Services Agreement (MSA) — Commercial Appendix B\n"
+            "## 1. Payment & Invoicing Terms\n"
+            "### 1.1 Net Payment Schedule\n"
+            "Standard enterprise contract review payment terms are Net-45 days from invoice date, "
+            "with early-payment 2% rebate for Net-15 settlement."
+        ).encode("utf-8")
+        sales_doc2 = service.ingest_bytes(
+            sales_msa_md,
+            filename="msa_commercial_appendix_b.md",
+            source="demo://sales/acme/x500/msa_commercial_appendix_b.md",
+            application_id="CPQ",
+            tenant_id="sales",
+            taxonomy={"brand": "acme", "series": "x500", "model": "*"},
+        )
+        try:
+            service.link_documents(
+                sales_doc1.document_id,
+                sales_doc2.document_id,
+                "depends_on",
+                "demo-seeder",
+                tenant_id="sales",
+            )
+        except Exception:
+            pass
+
+        summary["tenants_seeded"].append(
+            {
+                "tenant_id": "sales",
+                "tenant_name": "Sales",
+                "application_id": "CPQ",
+                "documents": [sales_doc1.document_id, sales_doc2.document_id],
+            }
+        )
+
+        # ------------------------------------------------------------------ 3. PRODUCT TENANT
+        # A. Structured Markdown Product Datasheet & Roadmap (Heading -> Section -> Sub-section)
+        product_md = (
+            "# Acme X500 Series Product Specifications & 2026 Roadmap\n"
+            "Official product specs, feature matrix, and compliance certification datasheet.\n\n"
+            "## 1. Model Comparison & Feature Matrix\n"
+            "Comparison of X510-Lite and X520-Pro hardware and bundle configuration options.\n\n"
+            "### 1.1 X520-Pro Flagship Specifications\n"
+            "The X520-Pro features a 320 bar dual-stage hydraulic pump, IP67 rugged enclosure, "
+            "redundant EtherCAT PLC controller, and ISO-13849 PL-e compliance certification.\n\n"
+            "## 2. Product Lifecycle & Release Roadmap\n"
+            "### 2.1 Q3 2026 Edge AI Telemetry Release\n"
+            "Roadmap planning includes over-the-air predictive maintenance release notes and BOM management "
+            "upgrades for all X500 Series units manufactured after July 2026."
+        ).encode("utf-8")
+        prod_doc1 = service.ingest_bytes(
+            product_md,
+            filename="acme/x500/x520-pro/x500_product_datasheet_roadmap.md",
+            source="demo://product/acme/x500/x520-pro/x500_product_datasheet_roadmap.md",
+            application_id="CPQ",
+            tenant_id="product",
+        )
+
+        # B. Structured CSV Bill of Materials & SKU Catalog (linked to prod_doc1)
+        product_csv = (
+            "sku,model,bundle_configuration,base_list_price_usd,compliance_certification,lifecycle_status\n"
+            "ACM-X520-PRO,x520-pro,Flagship Dual-Pump + EtherCAT Bundle,48500,ISO-13849-PLe / CE / UL,GA-Active\n"
+            "ACM-X510-LTE,x510-lite,Standard Single-Pump Bundle,29900,CE / UL,GA-Active\n"
+        ).encode("utf-8")
+        prod_doc2 = service.ingest_bytes(
+            product_csv,
+            filename="acme/x500/x500_sku_bom_catalog.csv",
+            source="demo://product/acme/x500/x500_sku_bom_catalog.csv",
+            application_id="CPQ",
+            tenant_id="product",
+            taxonomy={"brand": "acme", "series": "x500", "model": "*"},
+        )
+        try:
+            service.link_documents(
+                prod_doc1.document_id,
+                prod_doc2.document_id,
+                "depends_on",
+                "demo-seeder",
+                tenant_id="product",
+            )
+        except Exception:
+            pass
+
+        summary["tenants_seeded"].append(
+            {
+                "tenant_id": "product",
+                "tenant_name": "Product",
+                "application_id": "CPQ",
+                "documents": [prod_doc1.document_id, prod_doc2.document_id],
+            }
+        )
+        return summary
+
+    return await run_in_threadpool(_seed_sync)
+
+
+# ------------------------------------------------------------------ Direct File Upload & Immediate Ingestion
+@router.post(
+    "/upload",
+    status_code=201,
+    response_model=IndexedDocumentResponse,
+    summary="Upload a file and immediately parse, chunk (structured vs unstructured), embed, and index it",
+)
+async def upload_and_ingest_document(
+    file: UploadFile = File(..., description="Document or image file to upload and ingest"),
+    application_id: str = Form(default="CPQ"),
+    language: str | None = Form(default=None),
+    brand: str | None = Form(default=None),
+    series: str | None = Form(default=None),
+    model: str | None = Form(default=None),
+    technical_skills: str | None = Form(
+        default=None,
+        description="Optional comma-separated skills (e.g. 'hydraulic-repair,plc-programming')",
+    ),
+    tenant_id: str = Depends(get_tenant_id),
+    service: IngestionService = Depends(get_ingestion_service_dependency),
+) -> IndexedDocumentResponse:
+    """Direct file upload endpoint for the Admin Portal & API testing.
+
+    1. Validates ``application_id`` and the active ``tenant_id``'s ``allowed_types``.
+    2. Detects whether the uploaded file is **structured** (headings, sections, sub-sections, slides, sheets)
+       or **unstructured** (recursive sliding-window overlap).
+    3. Preserves embedded or standalone images byte-for-byte unchanged in ``AssetStore``.
+    4. Extracts/auto-detects taxonomy facets (including the tenant's configured ``skills``) and indexes into the Vector Store.
+    """
+    clean_app = validate_application_id(application_id)
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise BadRequestError("Filename is required", public_message="Filename is required")
+    data = await file.read()
+    if not data:
+        raise BadRequestError("Empty file", public_message="Uploaded file is empty")
+
+    explicit_tax: dict[str, Any] = {}
+    if language:
+        explicit_tax["language"] = language
+    if brand:
+        explicit_tax["brand"] = brand
+    if series:
+        explicit_tax["series"] = series
+    if model:
+        explicit_tax["model"] = model
+    if technical_skills:
+        skills_list = [s.strip() for s in technical_skills.split(",") if s.strip()]
+        if skills_list:
+            explicit_tax["technical_skills"] = skills_list
+
+    service.registry.register_application(clean_app, tenant_id=tenant_id)
+    source_uri = f"upload://{tenant_id}/{clean_app}/{filename}"
+    result = await run_in_threadpool(
+        lambda: service.ingest_bytes(
+            data,
+            filename=filename,
+            source=source_uri,
+            metadata={"source_type": "direct_upload", "original_filename": filename},
+            application_id=clean_app,
+            tenant_id=tenant_id,
+            taxonomy=explicit_tax or None,
+        )
+    )
+    doc = service.registry.get(result.document_id, tenant_id=tenant_id)
+    return IndexedDocumentResponse(
+        **asdict(doc),
+        linked_document_ids=service.registry.linked_ids(doc.document_id),
+    )
 
 
 # ------------------------------------------------------------------ Background Ingestion Jobs

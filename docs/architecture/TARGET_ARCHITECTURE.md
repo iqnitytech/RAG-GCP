@@ -684,7 +684,7 @@ Goal: pick the right agent for each user message, cheaply and predictably, from 
 
 ## 21. Implementation review and course corrections (2026-11-09)
 
-A review of the repository against this document found the points below. They are tracked in [TASK_LIST.md](TASK_LIST.md) (review table and tasks SEC-1..3, H-13..H-20, Slice 0, G-5a/b).
+A review of the repository against this document found the points below. They are tracked in [TASK_LIST.md](../TASK_LIST.md) (review table and tasks SEC-1..3, H-13..H-20, Slice 0, G-5a/b).
 
 ### 21.1 Orchestration runtime (ADR-017)
 - Define `AgentRuntimePort`: *run a released agent version for a principal and a message, within budgets, emitting events*.

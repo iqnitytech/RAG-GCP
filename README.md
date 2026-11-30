@@ -10,7 +10,7 @@ Enterprise-grade Retrieval Augmented Generation (RAG) platform built on **FastAP
 | [`rag-platform-sdk/`](rag-platform-sdk/) | Shared platform SDK source (`sdk/`), tests (`tests/`), changelog, and release script (`scripts/release.ps1`) |
 | [`infra/terraform/`](infra/terraform/) | Terraform infrastructure definitions for GCP resources, service accounts, and least-privilege IAM |
 | [`portals/`](portals/) | Frontend portal workspaces (`admin-portal`, `orchestration-portal`, `retrieval-portal`) |
-| [`docs/`](docs/) | Target architecture ([`TARGET_ARCHITECTURE.md`](docs/TARGET_ARCHITECTURE.md)), step-by-step build plan ([`TASK_LIST.md`](docs/TASK_LIST.md)), and developer guide ([`DEVELOPMENT.md`](docs/DEVELOPMENT.md)) |
+| [`docs/`](docs/) | [Documentation index](docs/README.md) for architecture, build/run guides, diagrams, function references, and the step-by-step build plan |
 | [`tests/`](tests/) | Repository-level end-to-end and smoke tests |
 | [`scripts/`](scripts/) | Developer and operational utility scripts |
 
@@ -40,8 +40,10 @@ Enterprise-grade Retrieval Augmented Generation (RAG) platform built on **FastAP
 
 ## Documentation
 
-- **[Developer Guide (`docs/DEVELOPMENT.md`)](docs/DEVELOPMENT.md)** — Prerequisites, environment files, authentication modes, running tests, SDK release flow, and deployment overview.
-- **[EDH Connector Architecture (`docs/EDH_CONNECTOR_ARCHITECTURE.md`)](docs/EDH_CONNECTOR_ARCHITECTURE.md)** — Strategy-Pattern Enterprise Data Hub connector (`sdk.edh`) for Data Lakes, Object Storage Hubs, and API-Driven Hubs using Python core libraries.
-- **[Target Architecture (`docs/TARGET_ARCHITECTURE.md`)](docs/TARGET_ARCHITECTURE.md)** — Hexagonal architecture, ingestion & online planes, security controls, and production readiness gates.
+- **[Developer Guide (`docs/build-and-run/DEVELOPMENT.md`)](docs/build-and-run/DEVELOPMENT.md)** — Prerequisites, environment files, authentication modes, running tests, SDK release flow, and deployment overview.
+- **[EDH Connector Architecture (`docs/architecture/EDH_CONNECTOR_ARCHITECTURE.md`)](docs/architecture/EDH_CONNECTOR_ARCHITECTURE.md)** — Proposed Strategy-Pattern connector design; the current backend source scanners support filesystem and GCS.
+- **[Target Architecture (`docs/architecture/TARGET_ARCHITECTURE.md`)](docs/architecture/TARGET_ARCHITECTURE.md)** — Hexagonal architecture, ingestion & online planes, security controls, and production readiness gates.
 - **[Task List (`docs/TASK_LIST.md`)](docs/TASK_LIST.md)** — Phased implementation checklist and review findings.
-- **[Authentication Architecture (`backend/AUTH_ARCHITECTURE.md`)](backend/AUTH_ARCHITECTURE.md)** — Detailed GCP WIF, ADC, impersonation, and API-key security reference.
+- **[Authentication Architecture (`docs/architecture/AUTH_ARCHITECTURE.md`)](docs/architecture/AUTH_ARCHITECTURE.md)** — Detailed GCP WIF, ADC, impersonation, and API-key security reference.
+- **[Function-by-function technical references (`docs/technical/`)](docs/technical/)** — Backend API, ingestion, retrieval, and Admin Portal function responsibilities.
+- **[Phase 1 documentation index (`docs/phase1.md`)](docs/phase1.md)** — Architecture, workflow, sequence diagrams, and local verification.

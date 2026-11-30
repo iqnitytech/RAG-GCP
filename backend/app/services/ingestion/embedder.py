@@ -70,7 +70,7 @@ class VertexEmbedder:
         )
         self._credentials_getter = credentials_getter
         self._timeout = timeout_seconds
-        self._client = http_client
+        self._client = http_client or httpx.Client(timeout=timeout_seconds)
 
     def _token(self) -> str:
         if self._credentials_getter is None:
@@ -89,12 +89,7 @@ class VertexEmbedder:
         }
         headers = {"Authorization": f"Bearer {self._token()}"}
         try:
-            client = self._client or httpx.Client(timeout=self._timeout)
-            try:
-                resp = client.post(self._url, json=body, headers=headers)
-            finally:
-                if self._client is None:
-                    client.close()
+            resp = self._client.post(self._url, json=body, headers=headers)
         except httpx.HTTPError as exc:
             logger.error("Vertex embedding request failed: %s", exc)
             raise EmbeddingError(f"Vertex embedding request failed: {exc}") from exc

@@ -1,12 +1,12 @@
 # Enterprise Data Hub (EDH) Connector Architecture
 
-Source code:
-- Connectors & strategies: [`rag-platform-sdk/sdk/connectors/edh/`](../rag-platform-sdk/sdk/connectors/edh/)
-- EDH models: [`rag-platform-sdk/sdk/models/edh_models/`](../rag-platform-sdk/sdk/models/edh_models/)
-- Service models: [`rag-platform-sdk/sdk/models/service_models/`](../rag-platform-sdk/sdk/models/service_models/)
-- Backend connector wiring: [`backend/app/connectors/`](../backend/app/connectors/)
-- Unit & contract tests: [`rag-platform-sdk/tests/unit/test_edh.py`](../rag-platform-sdk/tests/unit/test_edh.py)
-- Live HTTP & disk integration tests: [`rag-platform-sdk/tests/integration/test_edh_integration.py`](../rag-platform-sdk/tests/integration/test_edh_integration.py)
+> **Design reference, not current implementation.** The connector packages described below
+> are not present in this checkout. Current ingestion source adapters are in
+> [`folder_scanner.py`](../../backend/app/services/ingestion/folder_scanner.py), which supports
+> filesystem and GCS. The shared SDK currently contains its core app, auth, middleware, and
+> schema modules under [`rag-platform-sdk/sdk/`](../../rag-platform-sdk/sdk/).
+
+This document describes a possible vendor-neutral EDH connector design for future development.
 
 ---
 
@@ -19,10 +19,10 @@ The **Enterprise Data Hub (EDH) Connector** in `rag-platform-sdk` provides a uni
 | Principle | How `sdk.edh` Enforces It |
 |---|---|
 | **S**ingle Responsibility | `EdhConnector` owns resilience (circuit breaker + retry), telemetry logging, and input normalization; each strategy (`DataLakeStrategy`, `ObjectStorageHubStrategy`, `ApiDrivenEdhStrategy`, `InMemoryEdhStrategy`) translates to a single backend protocol; `_serde.py` handles record serialization; `_http.py` handles core-library HTTP and S3 SigV4 signing. |
-| **O**pen / Closed | New data hub providers are added by registering a strategy factory in [`EdhStrategyRegistry`](../rag-platform-sdk/sdk/edh/registry.py) without modifying [`EdhConnector`](../rag-platform-sdk/sdk/edh/connector.py) or application use cases. Dynamic arbitrary imports are disallowed. |
-| **L**iskov Substitution | Every strategy implements [`EdhStrategyPort`](../rag-platform-sdk/sdk/edh/ports.py) and is verified against the same parametrized contract test suite ([`test_edh.py`](../rag-platform-sdk/tests/test_edh.py)) covering `put_bytes`, `get_bytes`, `stream_chunks`, `head`, `list_objects` pagination, `delete` idempotency, `overwrite=False` conflict handling, and partitioned `write_records` / `read_records`. |
-| **I**nterface Segregation | Role-based `Protocol` interfaces in [`sdk/edh/ports.py`](../rag-platform-sdk/sdk/edh/ports.py): `EdhReadStrategyPort` (read-only consumers), `EdhWriteStrategyPort` (blob writers), `EdhRecordStrategyPort` (structured dataset readers/writers), and `EdhLifecyclePort` (`ping` / `close`). |
-| **D**ependency Inversion | Application services depend only on `EdhReadStrategyPort` / `EdhStrategyPort` or `EdhConnector`; credentials (`auth_token_getter`, `api_key_getter`, `access_key_getter`, `secret_key_getter`) and runtime settings are injected via [`EdhConnectorConfig`](../rag-platform-sdk/sdk/edh/models.py). |
+| **O**pen / Closed | In a future implementation, providers would be registered through an explicit allowlisted strategy registry rather than dynamic imports. |
+| **L**iskov Substitution | Each future strategy should implement the same contract for blob operations, pagination, idempotent deletion, conflict handling, and structured record access. |
+| **I**nterface Segregation | Separate read, write, record, and lifecycle protocols can keep consumer dependencies narrow. |
+| **D**ependency Inversion | Application services should depend on connector ports; credentials and runtime settings should be injected. |
 
 ---
 

@@ -1,8 +1,13 @@
-"""Per-application (and per-tenant) configurable chunking, retrieval and taxonomy facets.
+"""Per-tenant and per-application configurable chunking, retrieval, skills, allowed types, and taxonomy facets.
 
-Resolution order (later wins): built-in defaults -> JSON ``defaults`` -> JSON
-``applications.<id>`` -> runtime override saved for ``(tenant_id, application_id)``.
-A brand-new ``application_id`` therefore works immediately using the defaults.
+Resolution order (later wins):
+1. Built-in defaults
+2. JSON ``defaults``
+3. JSON ``tenants.<tenant_id>`` (tenant name, tenant skills catalog, tenant allowed file types, overrides)
+4. JSON ``applications.<application_id>``
+5. Runtime override saved for ``(tenant_id, application_id)`` or ``(tenant_id, "__tenant__")``.
+
+A brand-new ``tenant_id`` or ``application_id`` therefore works immediately using the defaults.
 """
 
 from __future__ import annotations
@@ -23,12 +28,56 @@ from app.core.tenancy import DEFAULT_TENANT_ID
 logger = logging.getLogger("app.ingestion.app_config")
 
 WILDCARD = "*"
+TENANT_SCOPE_APP_ID = "__tenant__"
+
+DEFAULT_ALLOWED_TYPES: tuple[str, ...] = (
+    ".pdf",
+    ".docx",
+    ".pptx",
+    ".xlsx",
+    ".csv",
+    ".tsv",
+    ".txt",
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".json",
+    ".jsonl",
+    ".ndjson",
+    ".xml",
+    ".eml",
+    ".rtf",
+    ".log",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+)
+
+DEFAULT_SKILLS: tuple[str, ...] = (
+    "general",
+    "troubleshooting",
+    "configuration",
+    "installation",
+    "billing",
+    "pricing",
+    "security",
+    "compliance",
+    "api-integration",
+)
 
 BUILTIN_DEFAULTS: dict[str, Any] = {
+    "tenant_name": "Default Enterprise Tenant",
+    "skills": list(DEFAULT_SKILLS),
+    "allowed_types": list(DEFAULT_ALLOWED_TYPES),
     "chunking": {
         "chunk_size": 1000,
         "chunk_overlap": 200,
         "prepend_taxonomy_header_for_embedding": False,
+        "structured_strategy": "headings_sections_subsections",
+        "unstructured_strategy": "recursive_overlap",
     },
     "retrieval": {
         "top_k": 5,
@@ -43,6 +92,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
         "detect_language_from_content": True,
         "extract_facets_from_folder_path": True,
         "extract_facets_from_document_headers": True,
+        "auto_detect_skills_from_content": True,
     },
     "facets": [
         {"key": "language", "label": "Language", "type": "keyword", "default": "en", "wildcard_enabled": True},
@@ -53,7 +103,24 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     ],
 }
 
-_ALLOWED_OVERRIDE_KEYS = {"name", "description", "chunking", "retrieval", "auto_extraction", "facets"}
+_ALLOWED_OVERRIDE_KEYS = {
+    "name",
+    "tenant_name",
+    "description",
+    "skills",
+    "allowed_types",
+    "chunking",
+    "retrieval",
+    "auto_extraction",
+    "facets",
+}
+
+
+def normalize_extension(ext: str) -> str:
+    clean = str(ext).strip().lower()
+    if not clean:
+        return ""
+    return clean if clean.startswith(".") else f".{clean}"
 
 
 @dataclass(frozen=True)
@@ -71,6 +138,35 @@ class FacetSpec:
     @property
     def is_list(self) -> bool:
         return self.type == "keyword_list"
+
+
+@dataclass(frozen=True)
+class TenantConfig:
+    """Tenant-level configuration resolved by ``tenant_id``."""
+
+    tenant_id: str
+    tenant_name: str
+    description: str
+    skills: tuple[str, ...]
+    allowed_types: tuple[str, ...]
+    vector_db_collection: str = ""
+
+    def is_extension_allowed(self, filename: str) -> bool:
+        if not self.allowed_types:
+            return True
+        name = filename.lower().strip()
+        ext = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+        return ext in self.allowed_types
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "tenant_name": self.tenant_name,
+            "description": self.description,
+            "skills": list(self.skills),
+            "allowed_types": list(self.allowed_types),
+            "vector_db_collection": self.vector_db_collection or f"rag_chunks_{self.tenant_id}",
+        }
 
 
 @dataclass(frozen=True)
@@ -92,6 +188,13 @@ class ApplicationConfig:
     extract_from_path: bool
     extract_from_headers: bool
     facets: tuple[FacetSpec, ...] = field(default_factory=tuple)
+    tenant_id: str = DEFAULT_TENANT_ID
+    tenant_name: str = "Default Enterprise Tenant"
+    skills: tuple[str, ...] = DEFAULT_SKILLS
+    allowed_types: tuple[str, ...] = DEFAULT_ALLOWED_TYPES
+    auto_detect_skills: bool = True
+    structured_strategy: str = "headings_sections_subsections"
+    unstructured_strategy: str = "recursive_overlap"
 
     def facet(self, key: str) -> FacetSpec | None:
         return next((f for f in self.facets if f.key == key), None)
@@ -99,15 +202,28 @@ class ApplicationConfig:
     def facet_keys(self) -> list[str]:
         return [f.key for f in self.facets if f.indexed]
 
+    def is_extension_allowed(self, filename: str) -> bool:
+        if not self.allowed_types:
+            return True
+        name = filename.lower().strip()
+        ext = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+        return ext in self.allowed_types
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "tenant_id": self.tenant_id,
+            "tenant_name": self.tenant_name,
             "application_id": self.application_id,
             "name": self.name,
             "description": self.description,
+            "skills": list(self.skills),
+            "allowed_types": list(self.allowed_types),
             "chunking": {
                 "chunk_size": self.chunk_size,
                 "chunk_overlap": self.chunk_overlap,
                 "prepend_taxonomy_header_for_embedding": self.prepend_taxonomy_header,
+                "structured_strategy": self.structured_strategy,
+                "unstructured_strategy": self.unstructured_strategy,
             },
             "retrieval": {
                 "top_k": self.top_k,
@@ -122,6 +238,7 @@ class ApplicationConfig:
                 "detect_language_from_content": self.detect_language,
                 "extract_facets_from_folder_path": self.extract_from_path,
                 "extract_facets_from_document_headers": self.extract_from_headers,
+                "auto_detect_skills_from_content": self.auto_detect_skills,
             },
             "facets": [
                 {
@@ -151,7 +268,39 @@ def deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str
     return out
 
 
-def _build_config(application_id: str, merged: Mapping[str, Any]) -> ApplicationConfig:
+def _normalize_skill_token(raw: str) -> str:
+    return re.sub(r"\s+", "-", str(raw).strip().lower())
+
+
+def _build_tenant_config(tenant_id: str, merged: Mapping[str, Any]) -> TenantConfig:
+    from app.core.config import get_settings
+
+    raw_name = merged.get("tenant_name") or merged.get("name") or tenant_id
+    raw_skills = merged.get("skills") or list(DEFAULT_SKILLS)
+    raw_types = merged.get("allowed_types") or list(DEFAULT_ALLOWED_TYPES)
+    skills = tuple(dict.fromkeys(_normalize_skill_token(s) for s in raw_skills if str(s).strip()))
+    allowed = tuple(dict.fromkeys(normalize_extension(t) for t in raw_types if normalize_extension(t)))
+    try:
+        vec_coll = get_settings().vector_collection_for_tenant(tenant_id)
+    except Exception:
+        vec_coll = f"rag_chunks_{tenant_id}"
+    return TenantConfig(
+        tenant_id=tenant_id,
+        tenant_name=str(raw_name),
+        description=str(merged.get("description", "")),
+        skills=skills,
+        allowed_types=allowed,
+        vector_db_collection=str(merged.get("vector_db_collection") or vec_coll),
+    )
+
+
+def _build_config(
+    application_id: str,
+    merged: Mapping[str, Any],
+    *,
+    tenant_id: str = DEFAULT_TENANT_ID,
+    tenant_cfg: TenantConfig | None = None,
+) -> ApplicationConfig:
     chunking, retrieval, auto = merged["chunking"], merged["retrieval"], merged["auto_extraction"]
     facets = tuple(
         FacetSpec(
@@ -166,6 +315,15 @@ def _build_config(application_id: str, merged: Mapping[str, Any]) -> Application
             indexed=bool(f.get("indexed", True)),
         )
         for f in merged.get("facets", [])
+    )
+    raw_skills = merged.get("skills") or (tenant_cfg.skills if tenant_cfg else DEFAULT_SKILLS)
+    raw_types = merged.get("allowed_types") or (tenant_cfg.allowed_types if tenant_cfg else DEFAULT_ALLOWED_TYPES)
+    skills = tuple(dict.fromkeys(_normalize_skill_token(s) for s in raw_skills if str(s).strip()))
+    allowed_types = tuple(dict.fromkeys(normalize_extension(t) for t in raw_types if normalize_extension(t)))
+    tenant_name = str(
+        merged.get("tenant_name")
+        or (tenant_cfg.tenant_name if tenant_cfg else None)
+        or tenant_id
     )
     return ApplicationConfig(
         application_id=application_id,
@@ -185,11 +343,18 @@ def _build_config(application_id: str, merged: Mapping[str, Any]) -> Application
         extract_from_path=bool(auto.get("extract_facets_from_folder_path", True)),
         extract_from_headers=bool(auto.get("extract_facets_from_document_headers", True)),
         facets=facets,
+        tenant_id=tenant_id,
+        tenant_name=tenant_name,
+        skills=skills,
+        allowed_types=allowed_types,
+        auto_detect_skills=bool(auto.get("auto_detect_skills_from_content", True)),
+        structured_strategy=str(chunking.get("structured_strategy", "headings_sections_subsections")),
+        unstructured_strategy=str(chunking.get("unstructured_strategy", "recursive_overlap")),
     )
 
 
 def validate_override(override: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate an admin-supplied application config override."""
+    """Validate an admin-supplied tenant or application config override."""
     unknown = set(override) - _ALLOWED_OVERRIDE_KEYS
     if unknown:
         raise BadRequestError(
@@ -202,6 +367,19 @@ def validate_override(override: Mapping[str, Any]) -> dict[str, Any]:
         raise BadRequestError("chunk_size too small", public_message="chunk_size must be >= 100")
     if "chunk_overlap" in chunking and int(chunking["chunk_overlap"]) < 0:
         raise BadRequestError("negative overlap", public_message="chunk_overlap must be >= 0")
+    if "allowed_types" in clean:
+        types_val = clean["allowed_types"]
+        if not isinstance(types_val, list) or not types_val:
+            raise BadRequestError(
+                "invalid allowed_types",
+                public_message="allowed_types must be a non-empty list of file extensions (e.g. ['.pdf', '.docx'])",
+            )
+        clean["allowed_types"] = [normalize_extension(t) for t in types_val if normalize_extension(t)]
+    if "skills" in clean:
+        skills_val = clean["skills"]
+        if not isinstance(skills_val, list):
+            raise BadRequestError("invalid skills", public_message="skills must be a list of strings")
+        clean["skills"] = [_normalize_skill_token(s) for s in skills_val if str(s).strip()]
     if "facets" in clean:
         facets = clean["facets"]
         if not isinstance(facets, list) or not all(isinstance(f, dict) and f.get("key") for f in facets):
@@ -216,7 +394,7 @@ def validate_override(override: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class ApplicationConfigRegistry:
-    """Loads ``application_taxonomy_config.json`` and merges runtime tenant overrides."""
+    """Loads ``application_taxonomy_config.json`` and merges tenant + application overrides."""
 
     def __init__(
         self,
@@ -233,23 +411,82 @@ class ApplicationConfigRegistry:
             self._defaults["chunking"]["chunk_size"] = chunk_size
         if chunk_overlap is not None:
             self._defaults["chunking"]["chunk_overlap"] = chunk_overlap
+        self._tenants: dict[str, dict[str, Any]] = {}
         self._apps: dict[str, dict[str, Any]] = {}
         self._overrides: dict[tuple[str, str], dict[str, Any]] = {}
         if config_path and Path(config_path).is_file():
             try:
                 data = json.loads(Path(config_path).read_text(encoding="utf-8"))
                 self._defaults = deep_merge(self._defaults, data.get("defaults", {}))
+                self._tenants = dict(data.get("tenants", {}))
                 self._apps = dict(data.get("applications", {}))
             except (OSError, ValueError):
                 logger.exception("Failed to load application config %s; using built-in defaults", config_path)
         if state_store is not None and hasattr(state_store, "load_app_configs"):
             self._overrides = dict(state_store.load_app_configs())
 
+    def get_tenant_config(self, tenant_id: str = DEFAULT_TENANT_ID) -> TenantConfig:
+        """Resolve tenant configuration (``tenant_id``, ``tenant_name``, ``skills``, ``allowed_types``)."""
+        with self._lock:
+            base: dict[str, Any] = {
+                "tenant_name": self._defaults.get("tenant_name", tenant_id),
+                "description": "",
+                "skills": self._defaults.get("skills", list(DEFAULT_SKILLS)),
+                "allowed_types": self._defaults.get("allowed_types", list(DEFAULT_ALLOWED_TYPES)),
+            }
+            if tenant_id in self._tenants:
+                base = deep_merge(base, self._tenants[tenant_id])
+            else:
+                base["tenant_name"] = tenant_id if tenant_id != DEFAULT_TENANT_ID else base["tenant_name"]
+            tenant_override = self._overrides.get((tenant_id, TENANT_SCOPE_APP_ID), {})
+            merged = deep_merge(base, tenant_override)
+            return _build_tenant_config(tenant_id, merged)
+
+    def list_tenants(self) -> list[TenantConfig]:
+        """List all configured tenants (from JSON + runtime overrides), preserving JSON declaration order."""
+        with self._lock:
+            ordered_ids: list[str] = list(self._tenants.keys())
+            for t_id, _ in self._overrides.keys():
+                if t_id not in ordered_ids:
+                    ordered_ids.append(t_id)
+            if DEFAULT_TENANT_ID not in ordered_ids:
+                ordered_ids.append(DEFAULT_TENANT_ID)
+        return [self.get_tenant_config(tid) for tid in ordered_ids]
+
+    def set_tenant_override(
+        self,
+        tenant_id: str,
+        override: Mapping[str, Any],
+    ) -> TenantConfig:
+        """Create or update tenant-level ``tenant_name``, ``skills``, ``allowed_types``, or defaults."""
+        clean = validate_override(override)
+        with self._lock:
+            key = (tenant_id, TENANT_SCOPE_APP_ID)
+            merged_override = deep_merge(self._overrides.get(key, {}), clean)
+            self._overrides[key] = merged_override
+        if self._state_store is not None and hasattr(self._state_store, "save_app_config"):
+            self._state_store.save_app_config(tenant_id, TENANT_SCOPE_APP_ID, merged_override)
+        return self.get_tenant_config(tenant_id)
+
     def get(self, application_id: str, tenant_id: str = DEFAULT_TENANT_ID) -> ApplicationConfig:
         with self._lock:
-            merged = deep_merge(self._defaults, self._apps.get(application_id, {}))
+            tenant_cfg = self.get_tenant_config(tenant_id)
+            merged = copy.deepcopy(self._defaults)
+            # Apply tenant-level JSON and runtime overrides
+            if tenant_id in self._tenants:
+                merged = deep_merge(merged, self._tenants[tenant_id])
+            merged = deep_merge(merged, self._overrides.get((tenant_id, TENANT_SCOPE_APP_ID), {}))
+            # Apply application-level JSON and runtime overrides (keeping tenant's name/skills/allowed_types when tenant defines them)
+            app_json = copy.deepcopy(self._apps.get(application_id, {}))
+            if tenant_id in self._tenants or (tenant_id, TENANT_SCOPE_APP_ID) in self._overrides:
+                app_json.pop("skills", None)
+                app_json.pop("allowed_types", None)
+                app_json.pop("tenant_name", None)
+                merged = deep_merge(merged, app_json)
+            else:
+                merged = deep_merge(merged, app_json)
             merged = deep_merge(merged, self._overrides.get((tenant_id, application_id), {}))
-            return _build_config(application_id, merged)
+            return _build_config(application_id, merged, tenant_id=tenant_id, tenant_cfg=tenant_cfg)
 
     def set_override(
         self, application_id: str, override: Mapping[str, Any], tenant_id: str = DEFAULT_TENANT_ID
@@ -258,8 +495,15 @@ class ApplicationConfigRegistry:
         with self._lock:
             key = (tenant_id, application_id)
             merged_override = deep_merge(self._overrides.get(key, {}), clean)
-            candidate = deep_merge(deep_merge(self._defaults, self._apps.get(application_id, {})), merged_override)
-            cfg = _build_config(application_id, candidate)
+            tenant_cfg = self.get_tenant_config(tenant_id)
+            candidate = deep_merge(
+                deep_merge(
+                    deep_merge(self._defaults, self._tenants.get(tenant_id, {})),
+                    self._apps.get(application_id, {}),
+                ),
+                merged_override,
+            )
+            cfg = _build_config(application_id, candidate, tenant_id=tenant_id, tenant_cfg=tenant_cfg)
             if cfg.chunk_overlap >= cfg.chunk_size:
                 raise BadRequestError(
                     "overlap >= size", public_message="chunk_overlap must be smaller than chunk_size"
@@ -298,6 +542,23 @@ def detect_language(text: str) -> str | None:
     scores = {lang: sum(1 for t in tokens if t in words) for lang, words in _STOPWORDS.items()}
     best, score = max(scores.items(), key=lambda kv: kv[1])
     return best if score >= 3 else None
+
+
+def detect_skills_from_text(text: str, configured_skills: tuple[str, ...]) -> list[str]:
+    """Match configured tenant/application skills mentioned in the document text."""
+    if not text or not configured_skills:
+        return []
+    sample = text[:12000].lower()
+    matched: list[str] = []
+    for skill in configured_skills:
+        norm = _normalize_skill_token(skill)
+        if not norm or norm == "general":
+            continue
+        # Match either hyphenated ("hydraulic-repair") or space-separated ("hydraulic repair")
+        phrase = norm.replace("-", r"[\s\-_]+")
+        if re.search(rf"\b{phrase}\b", sample):
+            matched.append(norm)
+    return sorted(set(matched))
 
 
 def normalize_value(spec: FacetSpec, value: Any) -> str:
@@ -359,6 +620,15 @@ def extract_taxonomy(
                 value = m.group(1)
         if value is None and spec.key == "language" and config.detect_language:
             value = detect_language(text)
+        if (
+            value in (None, "", [])
+            and spec.key in {"technical_skills", "skills"}
+            and config.auto_detect_skills
+            and config.skills
+        ):
+            detected = detect_skills_from_text(text, config.skills)
+            if detected:
+                value = detected
         if value is None:
             value = spec.default
         coerced = _coerce(spec, value)

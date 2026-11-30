@@ -20,6 +20,12 @@ virtual/
 .environment/
 environment/
 -/
+backend/.qdrant_db/
+backend/.data_lake/
+backend/.assets/
+.qdrant_db/
+.data_lake/
+.assets/
 
 # Terraform
 **/.terraform/

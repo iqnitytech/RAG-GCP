@@ -47,7 +47,12 @@ from app.services.ingestion.registry import (
     validate_application_id,
 )
 from app.services.ingestion.structure import ParsedDocument
-from app.services.ingestion.structured_chunker import Chunk, build_chunks, strategy_name
+from app.services.ingestion.structured_chunker import (
+    Chunk,
+    build_chunks,
+    strategy_name,
+    sub_strategy_name,
+)
 from app.services.ingestion.structured_parsers import (
     parse_structured,
     split_text_into_sections,
@@ -280,6 +285,14 @@ class IngestionService:
         doc_id = content_doc_id(source, version_Basis, clean_app, clean_tenant)
         document_id = document_id_for(source, clean_app, clean_tenant)
 
+        previous_version_id = None
+        try:
+            previous_version_id = self.registry.get(
+                document_id, tenant_id=clean_tenant
+            ).version_id
+        except DocumentNotFoundError:
+            pass
+
         if self._is_version_indexed(doc_id):
             return DocumentResult(
                 doc_id,
@@ -298,11 +311,15 @@ class IngestionService:
         )
         header_str = taxonomy_header(resolved_taxonomy) if app_cfg.prepend_taxonomy_header else ""
 
-        # Store every image byte-for-byte unchanged in AssetStore
+        # Store every unique image byte-for-byte unchanged in AssetStore (deduplicate repeated page icons by sha256)
         stored_image_uris: list[str] = []
+        sha_to_uri: dict[str, str] = {}
         for img in parsed.images:
-            key = asset_key(clean_tenant, clean_app, document_id, img.sha256, img.name)
-            uri = self.asset_store.put(key=key, data=img.data, mime_type=img.mime_type)
+            uri = sha_to_uri.get(img.sha256)
+            if uri is None:
+                key = asset_key(clean_tenant, clean_app, document_id, img.sha256, img.name)
+                uri = self.asset_store.put(key=key, data=img.data, mime_type=img.mime_type)
+                sha_to_uri[img.sha256] = uri
             stored_image_uris.append(uri)
 
         chunks_list: list[Chunk] = []
@@ -342,7 +359,12 @@ class IngestionService:
             else []
         )
         strat = strategy_name(parsed)
+        sub_strat = sub_strategy_name(parsed)
         total_chunks = len(chunks_list)
+        if hasattr(self._store, "collection_for_tenant"):
+            tenant_vec_collection = self._store.collection_for_tenant(clean_tenant)
+        else:
+            tenant_vec_collection = getattr(self._store, "collection", f"rag_chunks_{clean_tenant}")
 
         # Batched embedding + upsert so large documents never spike memory
         for batch_start in range(0, total_chunks, self._embed_batch_size):
@@ -364,6 +386,8 @@ class IngestionService:
                             **base_meta,
                             **resolved_taxonomy,
                             "tenant_id": clean_tenant,
+                            "tenant_name": app_cfg.tenant_name,
+                            "vector_db_collection": tenant_vec_collection,
                             "application_id": clean_app,
                             "doc_id": doc_id,
                             "document_id": document_id,
@@ -373,11 +397,23 @@ class IngestionService:
                             "chunk_count": total_chunks,
                             "text": chunk_obj.text,
                             "heading_path": list(chunk_obj.heading_path),
-                            "section": " > ".join(chunk_obj.heading_path),
+                            "heading": chunk_obj.heading,
+                            "section": chunk_obj.section,
+                            "subsection": chunk_obj.subsection,
                             "page": chunk_obj.page,
                             "image_uris": chunk_images,
                             "structured": parsed.structured,
+                            "data_classification": "structured" if parsed.structured else "unstructured",
                             "chunking_strategy": strat,
+                            "chunking_sub_strategy": sub_strat,
+                            "chunk_type": chunk_obj.chunk_type,
+                            "entity_key": chunk_obj.entity_key,
+                            "table_columns": list(chunk_obj.table_columns),
+                            "row_count": chunk_obj.row_count,
+                            "parent_chunk_id": chunk_obj.parent_chunk_id,
+                            "parent_text": chunk_obj.parent_text,
+                            "contextual_header": chunk_obj.contextual_header,
+                            "layout_type": chunk_obj.layout_type,
                         },
                     )
                 )
@@ -393,13 +429,16 @@ class IngestionService:
                 application_id=clean_app,
                 tenant_id=clean_tenant,
                 taxonomy=resolved_taxonomy,
-                image_count=len(stored_image_uris),
+                image_count=len(set(stored_image_uris)),
                 structured=parsed.structured,
                 chunking_strategy=strat,
             )
         )
+        if previous_version_id and previous_version_id != doc_id:
+            self._store.delete_document(previous_version_id)
         with self._lock:
             self._indexed_docs.add(doc_id)
+        unique_image_uris = list(dict.fromkeys(stored_image_uris))
         logger.info(
             "Indexed document -- tenant=%s app=%s source=%s strategy=%s chunks=%d images=%d",
             clean_tenant,
@@ -407,7 +446,7 @@ class IngestionService:
             source,
             strat,
             total_chunks,
-            len(stored_image_uris),
+            len(unique_image_uris),
         )
         return DocumentResult(
             doc_id=doc_id,
@@ -417,7 +456,7 @@ class IngestionService:
             application_id=clean_app,
             tenant_id=clean_tenant,
             taxonomy=resolved_taxonomy,
-            image_uris=stored_image_uris,
+            image_uris=unique_image_uris,
             structured=parsed.structured,
             chunking_strategy=strat,
         )
@@ -485,6 +524,21 @@ class IngestionService:
                 f"Document size {len(data)} exceeds max_document_bytes={self._max_document_bytes}",
                 public_message="Document exceeds maximum allowed file size",
             )
+        clean_app = validate_application_id(application_id)
+        clean_tenant = validate_tenant_id(tenant_id)
+        app_cfg = self.app_configs.get(clean_app, tenant_id=clean_tenant)
+        if filename and "." in filename and not app_cfg.is_extension_allowed(filename):
+            ext = "." + filename.lower().rsplit(".", 1)[-1]
+            raise BadRequestError(
+                f"File type {ext!r} is not in allowed_types for tenant={clean_tenant!r} app={clean_app!r}",
+                public_message=(
+                    f"File type '{ext}' is not allowed for tenant '{clean_tenant}' "
+                    f"(allowed: {', '.join(app_cfg.allowed_types)})"
+                ),
+            )
+        # Step 1: Inspect uploaded file to determine whether it is structured or unstructured
+        # - Structured: split by headings, sections, sub-sections (or slides/sheets/keys)
+        # - Unstructured: split with recursive paragraph -> line -> sentence -> word sliding-window overlap
         parsed = parse_structured(
             data,
             filename,
@@ -495,8 +549,8 @@ class IngestionService:
             parsed,
             source=source,
             filename=filename,
-            application_id=application_id,
-            tenant_id=tenant_id,
+            application_id=clean_app,
+            tenant_id=clean_tenant,
             metadata=metadata,
             taxonomy=taxonomy,
         )
