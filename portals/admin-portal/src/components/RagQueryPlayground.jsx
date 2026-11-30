@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+const EMPTY_IMAGES = [];
 
 function cleanImageName(uri) {
   const base = (uri || "").split(/[\\/]/).pop() || "Retrieved image";
   return base.replace(/^[0-9a-f]{16}_/i, "");
 }
 
-function RetrievedImage({ uri, index, onLoadImage }) {
+const RetrievedImage = memo(function RetrievedImage({ uri, index, onLoadImage }) {
   const [src, setSrc] = useState("");
   const [error, setError] = useState("");
 
@@ -75,9 +77,9 @@ function RetrievedImage({ uri, index, onLoadImage }) {
       </figcaption>
     </figure>
   );
-}
+});
 
-function InlineStepImage({ uri, figNum, alt, onLoadImage }) {
+const InlineStepImage = memo(function InlineStepImage({ uri, figNum, alt, onLoadImage }) {
   const [src, setSrc] = useState("");
   const [error, setError] = useState("");
 
@@ -155,7 +157,7 @@ function InlineStepImage({ uri, figNum, alt, onLoadImage }) {
       )}
     </span>
   );
-}
+});
 
 function resolveRagImageRef(rawRef, images) {
   if (!rawRef || !Array.isArray(images) || images.length === 0) return null;
@@ -174,66 +176,80 @@ function resolveRagImageRef(rawRef, images) {
   return null;
 }
 
-function MarkdownContent({ children, images = [], onLoadImage, compact = false }) {
+const MarkdownContent = memo(function MarkdownContent({
+  children,
+  images = EMPTY_IMAGES,
+  onLoadImage,
+  compact = false,
+}) {
   const rawText = String(children || "");
-  const normalizedText = compact
-    ? rawText.replace(/\[Figure:\s*([^\]]+)\]/gi, (_, fname) => {
-        const resolved = resolveRagImageRef(fname.trim(), images);
-        return resolved
-          ? `[Figure #${resolved.figNum}: ${fname.trim()}](#retrieved-image-${resolved.figNum})`
-          : `*[Figure: ${fname.trim()}]*`;
-      })
-    : rawText;
+  const normalizedText = useMemo(
+    () =>
+      compact
+        ? rawText.replace(/\[Figure:\s*([^\]]+)\]/gi, (_, fname) => {
+            const resolved = resolveRagImageRef(fname.trim(), images);
+            return resolved
+              ? `[Figure #${resolved.figNum}: ${fname.trim()}](#retrieved-image-${resolved.figNum})`
+              : `*[Figure: ${fname.trim()}]*`;
+          })
+        : rawText,
+    [compact, images, rawText]
+  );
+
+  const mdComponents = useMemo(
+    () => ({
+      img: ({ src, alt }) => {
+        const resolved = resolveRagImageRef(src, images);
+        if (resolved && onLoadImage && !compact) {
+          return (
+            <InlineStepImage
+              uri={resolved.uri}
+              figNum={resolved.figNum}
+              alt={alt}
+              onLoadImage={onLoadImage}
+            />
+          );
+        }
+        if (resolved) {
+          return (
+            <a href={`#retrieved-image-${resolved.figNum}`} style={{ fontWeight: 600 }}>
+              [View Figure #{resolved.figNum}: {alt || cleanImageName(resolved.uri)}]
+            </a>
+          );
+        }
+        return <img src={src} alt={alt || ""} style={{ maxWidth: "100%" }} />;
+      },
+      a: ({ href, children: linkChildren }) => {
+        const resolved = resolveRagImageRef(href, images);
+        if (resolved) {
+          return (
+            <a href={`#retrieved-image-${resolved.figNum}`} style={{ fontWeight: 600 }}>
+              {linkChildren} (Figure #{resolved.figNum})
+            </a>
+          );
+        }
+        return (
+          <a href={href} target={href && href.startsWith("#") ? undefined : "_blank"} rel="noreferrer">
+            {linkChildren}
+          </a>
+        );
+      },
+    }),
+    [compact, images, onLoadImage]
+  );
 
   return (
     <div className="markdown-content">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={(url) => url}
-        components={{
-          img: ({ src, alt }) => {
-            const resolved = resolveRagImageRef(src, images);
-            if (resolved && onLoadImage && !compact) {
-              return (
-                <InlineStepImage
-                  uri={resolved.uri}
-                  figNum={resolved.figNum}
-                  alt={alt}
-                  onLoadImage={onLoadImage}
-                />
-              );
-            }
-            if (resolved) {
-              return (
-                <a href={`#retrieved-image-${resolved.figNum}`} style={{ fontWeight: 600 }}>
-                  [View Figure #{resolved.figNum}: {alt || cleanImageName(resolved.uri)}]
-                </a>
-              );
-            }
-            return <img src={src} alt={alt || ""} style={{ maxWidth: "100%" }} />;
-          },
-          a: ({ href, children: linkChildren }) => {
-            const resolved = resolveRagImageRef(href, images);
-            if (resolved) {
-              return (
-                <a href={`#retrieved-image-${resolved.figNum}`} style={{ fontWeight: 600 }}>
-                  {linkChildren} (Figure #{resolved.figNum})
-                </a>
-              );
-            }
-            return (
-              <a href={href} target={href && href.startsWith("#") ? undefined : "_blank"} rel="noreferrer">
-                {linkChildren}
-              </a>
-            );
-          },
-        }}
+        components={mdComponents}
       >
         {normalizedText}
       </ReactMarkdown>
     </div>
   );
-}
+});
 
 export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRunQuery, onLoadImage }) {
   const [query, setQuery] = useState("");
@@ -391,7 +407,7 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
             )}
           </h4>
           <div style={{ background: "#f8fafc", padding: "0.75rem", borderRadius: "6px" }}>
-            <MarkdownContent images={response.images || []} onLoadImage={onLoadImage}>
+            <MarkdownContent images={response.images || EMPTY_IMAGES} onLoadImage={onLoadImage}>
               {response.answer}
             </MarkdownContent>
           </div>
@@ -465,7 +481,7 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
                   </div>
                 )}
                 <div style={{ marginTop: "0.25rem", color: "#334155" }}>
-                  <MarkdownContent compact images={response.images || []}>
+                  <MarkdownContent compact images={response.images || EMPTY_IMAGES}>
                     {c.text}
                   </MarkdownContent>
                 </div>

@@ -358,7 +358,7 @@ class Settings(BaseSettings):
     )
     # Per-process requests/minute per caller; 0 disables rate limiting.
     rate_limit_per_minute: int = Field(
-        default=60,
+        default=300,
         ge=0,
         validation_alias=AliasChoices("RATE_LIMIT_PER_MINUTE", "rate_limit_per_minute"),
     )

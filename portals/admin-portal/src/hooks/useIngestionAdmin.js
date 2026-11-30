@@ -3,6 +3,7 @@ import { ingestionApi } from "../services/ingestionApi";
 
 export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTenantId = "technical") {
   const [apiKey, setApiKey] = useState("");
+  const [debouncedApiKey, setDebouncedApiKey] = useState("");
   const [tenantId, setTenantId] = useState(initialTenantId);
   const [tenants, setTenants] = useState([
     { tenant_id: "technical", tenant_name: "Technical", skills: [], allowed_types: [] },
@@ -22,33 +23,62 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [tenantList, activeTenantCfg, apps, jobList, docList] = await Promise.all([
-        ingestionApi.listTenants(apiKey),
-        ingestionApi.getTenantConfig(tenantId, apiKey),
-        ingestionApi.listApplications(apiKey, tenantId),
-        ingestionApi.listJobs(applicationId, apiKey, tenantId),
-        ingestionApi.listDocuments(applicationId, apiKey, tenantId),
-      ]);
-      if (Array.isArray(tenantList) && tenantList.length > 0) {
-        setTenants(tenantList);
+  // Deduplicate concurrent refresh() calls (e.g. React.StrictMode double-mount) and cache image blobs
+  const inFlightRefreshRef = useRef({ key: "", promise: null });
+  const tenantsLoadedForKeyRef = useRef(null);
+  const assetCacheRef = useRef(new Map());
+
+  // Debounce API key typing so each keystroke does not fire 5 API calls
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedApiKey(apiKey), 350);
+    return () => clearTimeout(timer);
+  }, [apiKey]);
+
+  const refresh = useCallback(
+    async ({ forceTenants = false } = {}) => {
+      const reqKey = `${tenantId}::${applicationId}::${debouncedApiKey}::${forceTenants ? "1" : "0"}`;
+      if (inFlightRefreshRef.current.key === reqKey && inFlightRefreshRef.current.promise) {
+        return inFlightRefreshRef.current.promise;
       }
-      setTenantConfig(activeTenantCfg);
-      if (Array.isArray(apps) && apps.length > 0) {
-        setApplications(apps);
-      }
-      jobsRef.current = jobList;
-      setJobs(jobList);
-      setDocuments(docList);
-    } catch (err) {
-      setError(err.message || "Failed to load Admin Portal data");
-    } finally {
-      setLoading(false);
-    }
-  }, [applicationId, apiKey, tenantId]);
+
+      const run = (async () => {
+        setLoading(true);
+        setError("");
+        try {
+          const needTenants = forceTenants || tenantsLoadedForKeyRef.current !== debouncedApiKey;
+          const [tenantList, activeTenantCfg, apps, jobList, docList] = await Promise.all([
+            needTenants ? ingestionApi.listTenants(debouncedApiKey) : Promise.resolve(null),
+            ingestionApi.getTenantConfig(tenantId, debouncedApiKey),
+            ingestionApi.listApplications(debouncedApiKey, tenantId),
+            ingestionApi.listJobs(applicationId, debouncedApiKey, tenantId),
+            ingestionApi.listDocuments(applicationId, debouncedApiKey, tenantId),
+          ]);
+          if (Array.isArray(tenantList) && tenantList.length > 0) {
+            setTenants(tenantList);
+            tenantsLoadedForKeyRef.current = debouncedApiKey;
+          }
+          setTenantConfig(activeTenantCfg);
+          if (Array.isArray(apps) && apps.length > 0) {
+            setApplications(apps);
+          }
+          jobsRef.current = jobList;
+          setJobs(jobList);
+          setDocuments(docList);
+        } catch (err) {
+          setError(err.message || "Failed to load Admin Portal data");
+        } finally {
+          setLoading(false);
+          if (inFlightRefreshRef.current.key === reqKey) {
+            inFlightRefreshRef.current = { key: "", promise: null };
+          }
+        }
+      })();
+
+      inFlightRefreshRef.current = { key: reqKey, promise: run };
+      return run;
+    },
+    [applicationId, debouncedApiKey, tenantId]
+  );
 
   useEffect(() => {
     refresh();
@@ -62,13 +92,13 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
       }
 
       try {
-        const jobList = await ingestionApi.listJobs(applicationId, apiKey, tenantId);
+        const jobList = await ingestionApi.listJobs(applicationId, debouncedApiKey, tenantId);
         if (cancelled) return;
         jobsRef.current = jobList;
         setJobs(jobList);
 
         if (!jobList.some((job) => job.status === "pending" || job.status === "running")) {
-          const docList = await ingestionApi.listDocuments(applicationId, apiKey, tenantId);
+          const docList = await ingestionApi.listDocuments(applicationId, debouncedApiKey, tenantId);
           if (!cancelled) setDocuments(docList);
         }
       } catch (err) {
@@ -81,79 +111,103 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
       cancelled = true;
       clearInterval(timer);
     };
-  }, [applicationId, apiKey, tenantId]);
+  }, [applicationId, debouncedApiKey, tenantId]);
 
-  const addApplication = async (newAppId, name, description) => {
-    const created = await ingestionApi.registerApplication(
-      { applicationId: newAppId, name, description },
-      apiKey,
-      tenantId
-    );
-    setApplicationId(created.application_id);
-    await refresh();
-    return created;
-  };
+  const addApplication = useCallback(
+    async (newAppId, name, description) => {
+      const created = await ingestionApi.registerApplication(
+        { applicationId: newAppId, name, description },
+        apiKey,
+        tenantId
+      );
+      setApplicationId(created.application_id);
+      return created;
+    },
+    [apiKey, tenantId]
+  );
 
-  const uploadAndIngestFile = async ({
-    file,
-    language,
-    brand,
-    series,
-    model,
-    technicalSkills,
-  }) => {
-    const doc = await ingestionApi.uploadAndIngestFile(
-      { file, applicationId, language, brand, series, model, technicalSkills },
-      apiKey,
-      tenantId
-    );
-    await refresh();
-    return doc;
-  };
+  const uploadAndIngestFile = useCallback(
+    async ({ file, language, brand, series, model, technicalSkills }) => {
+      const doc = await ingestionApi.uploadAndIngestFile(
+        { file, applicationId, language, brand, series, model, technicalSkills },
+        apiKey,
+        tenantId
+      );
+      await refresh();
+      return doc;
+    },
+    [apiKey, applicationId, refresh, tenantId]
+  );
 
-  const triggerSharedFolderIngestion = async ({ provider, sharedPaths, zone, limit }) => {
-    const job = await ingestionApi.startSharedPathJob(
-      { applicationId, provider, sharedPaths, zone, limit },
-      apiKey,
-      tenantId
-    );
-    await refresh();
-    return job;
-  };
+  const triggerSharedFolderIngestion = useCallback(
+    async ({ provider, sharedPaths, zone, limit }) => {
+      const job = await ingestionApi.startSharedPathJob(
+        { applicationId, provider, sharedPaths, zone, limit },
+        apiKey,
+        tenantId
+      );
+      await refresh();
+      return job;
+    },
+    [apiKey, applicationId, refresh, tenantId]
+  );
 
-  const createDocumentLink = async ({ sourceDocumentId, targetDocumentId, relationType, createdBy }) => {
-    const link = await ingestionApi.linkDocuments(
-      { sourceDocumentId, targetDocumentId, relationType, createdBy },
-      apiKey,
-      tenantId
-    );
-    await refresh();
-    return link;
-  };
+  const createDocumentLink = useCallback(
+    async ({ sourceDocumentId, targetDocumentId, relationType, createdBy }) => {
+      const link = await ingestionApi.linkDocuments(
+        { sourceDocumentId, targetDocumentId, relationType, createdBy },
+        apiKey,
+        tenantId
+      );
+      await refresh();
+      return link;
+    },
+    [apiKey, refresh, tenantId]
+  );
 
-  const removeDocumentLink = async ({ documentId, linkId }) => {
-    await ingestionApi.unlinkDocuments({ documentId, linkId }, apiKey, tenantId);
-    await refresh();
-  };
+  const removeDocumentLink = useCallback(
+    async ({ documentId, linkId }) => {
+      await ingestionApi.unlinkDocuments({ documentId, linkId }, apiKey, tenantId);
+      await refresh();
+    },
+    [apiKey, refresh, tenantId]
+  );
 
-  const runRagQuery = async (queryParams) => {
-    return ingestionApi.queryRag(
-      { applicationId, ...queryParams },
-      apiKey,
-      tenantId
-    );
-  };
+  const runRagQuery = useCallback(
+    async (queryParams) => {
+      return ingestionApi.queryRag({ applicationId, ...queryParams }, apiKey, tenantId);
+    },
+    [apiKey, applicationId, tenantId]
+  );
 
   const loadImage = useCallback(
-    (uri) => ingestionApi.getAsset(uri, applicationId, apiKey, tenantId),
+    (uri) => {
+      const cacheKey = `${tenantId}::${applicationId}::${apiKey}::${uri}`;
+      const existing = assetCacheRef.current.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
+      const promise = ingestionApi.getAsset(uri, applicationId, apiKey, tenantId).catch((err) => {
+        assetCacheRef.current.delete(cacheKey);
+        throw err;
+      });
+      if (assetCacheRef.current.size >= 200) {
+        const oldestKey = assetCacheRef.current.keys().next().value;
+        assetCacheRef.current.delete(oldestKey);
+      }
+      assetCacheRef.current.set(cacheKey, promise);
+      return promise;
+    },
     [applicationId, apiKey, tenantId]
   );
 
-  const seedDemoData = async () => {
+  const seedDemoData = useCallback(async () => {
     const res = await ingestionApi.seedDemoTenants(apiKey);
-    await refresh();
+    await refresh({ forceTenants: true });
     return res;
-  };
+  }, [apiKey, refresh]);
+
+  const manualRefresh = useCallback(() => refresh({ forceTenants: true }), [refresh]);
 
   return {
     apiKey,
@@ -169,7 +223,7 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
     documents,
     loading,
     error,
-    refresh,
+    refresh: manualRefresh,
     addApplication,
     uploadAndIngestFile,
     triggerSharedFolderIngestion,
