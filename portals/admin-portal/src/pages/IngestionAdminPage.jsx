@@ -31,6 +31,7 @@ export function IngestionAdminPage() {
     createDocumentLink,
     removeDocumentLink,
     runRagQuery,
+    runOrchestratedQuery,
     loadImage,
     seedDemoData,
   } = useIngestionAdmin("CustomerExperience", "technical");
@@ -103,6 +104,7 @@ export function IngestionAdminPage() {
             tenantConfig={tenantConfig}
             applicationId={applicationId}
             onRunQuery={runRagQuery}
+            onOrchestrateQuery={runOrchestratedQuery}
             onLoadImage={loadImage}
           />
         </div>

@@ -214,10 +214,82 @@ export const ingestionApi = {
     });
   },
 
+  // Multi-RAG Orchestration & Auto-Routing
+  orchestrateRoute({ query, allowedTenants, allowedApplications, preferredApplicationId, maxRoutes = 2 }, apiKey, tenantId = "") {
+    const payload = {
+      query,
+      max_routes: Number(maxRoutes) || 2,
+    };
+    if (allowedTenants && allowedTenants.length > 0) payload.allowed_tenants = allowedTenants;
+    if (allowedApplications && allowedApplications.length > 0) payload.allowed_applications = allowedApplications;
+    if (preferredApplicationId) payload.preferred_application_id = preferredApplicationId;
+    return requestJson("/orchestration/route", {
+      method: "POST",
+      apiKey,
+      tenantId,
+      body: payload,
+    });
+  },
+
+  orchestrateQuery(
+    {
+      preferredApplicationId,
+      query,
+      topK = 5,
+      expandLinkedDocuments = true,
+      enableFallback = true,
+      maxRoutes = 2,
+      language,
+      brand,
+      series,
+      model,
+      technicalSkills,
+    },
+    apiKey,
+    tenantId = ""
+  ) {
+    const payload = {
+      query,
+      top_k: Number(topK) || 5,
+      expand_linked_documents: Boolean(expandLinkedDocuments),
+      enable_fallback: Boolean(enableFallback),
+      max_routes: Number(maxRoutes) || 2,
+    };
+    if (preferredApplicationId) payload.preferred_application_id = preferredApplicationId;
+    if (language) payload.language = language;
+    if (brand) payload.brand = brand;
+    if (series) payload.series = series;
+    if (model) payload.model = model;
+    if (technicalSkills && technicalSkills.length > 0) {
+      payload.technical_skills = technicalSkills;
+    }
+    return requestJson("/orchestration/query", {
+      method: "POST",
+      apiKey,
+      tenantId,
+      body: payload,
+    });
+  },
+
   async getAsset(uri, applicationId, apiKey, tenantId = "default") {
-    const params = new URLSearchParams({ uri, application_id: applicationId });
+    let resolvedTenant = tenantId;
+    let resolvedApp = applicationId;
+    // Automatically infer tenant & application from local://<tenant>/<app>/... or gs://<bucket>/<prefix>/<tenant>/<app>/...
+    // so cross-RAG orchestrated answers load images from any winning tenant/application cleanly.
+    const localMatch = String(uri || "").match(/^local:\/\/([^/]+)\/([^/]+)\//);
+    if (localMatch) {
+      resolvedTenant = localMatch[1];
+      resolvedApp = localMatch[2];
+    } else {
+      const gcsMatch = String(uri || "").match(/^gs:\/\/[^/]+\/[^/]+\/([^/]+)\/([^/]+)\//);
+      if (gcsMatch) {
+        resolvedTenant = gcsMatch[1];
+        resolvedApp = gcsMatch[2];
+      }
+    }
+    const params = new URLSearchParams({ uri, application_id: resolvedApp });
     const response = await fetch(`${DEFAULT_BASE_URL}/ingestion/assets?${params}`, {
-      headers: buildHeaders({ apiKey, tenantId, json: false }),
+      headers: buildHeaders({ apiKey, tenantId: resolvedTenant, json: false }),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));

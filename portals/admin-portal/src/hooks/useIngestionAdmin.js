@@ -180,6 +180,17 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
     [apiKey, applicationId, tenantId]
   );
 
+  const runOrchestratedQuery = useCallback(
+    async (queryParams) => {
+      return ingestionApi.orchestrateQuery(
+        { preferredApplicationId: applicationId, ...queryParams },
+        apiKey,
+        tenantId
+      );
+    },
+    [apiKey, applicationId, tenantId]
+  );
+
   const loadImage = useCallback(
     (uri) => {
       const cacheKey = `${tenantId}::${applicationId}::${apiKey}::${uri}`;
@@ -230,6 +241,7 @@ export function useIngestionAdmin(initialAppId = "CustomerExperience", initialTe
     createDocumentLink,
     removeDocumentLink,
     runRagQuery,
+    runOrchestratedQuery,
     loadImage,
     seedDemoData,
   };

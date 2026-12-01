@@ -9,6 +9,7 @@ from sdk import create_base_app, require_sdk_version
 
 from app.api.documents.documents import router as documents_router
 from app.api.ingestion.ingestion import router as ingestion_router
+from app.api.orchestration import router as orchestration_router
 from app.api.rag.rag import router as rag_router
 from app.core.config import get_settings
 from app.models.request.validations.document_upload_validation import MAX_REQUEST_SIZE
@@ -91,6 +92,7 @@ def create_app() -> FastAPI:
     app.include_router(documents_router)
     app.include_router(ingestion_router)
     app.include_router(rag_router)
+    app.include_router(orchestration_router)
     return app
 
 

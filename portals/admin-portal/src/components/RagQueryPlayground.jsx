@@ -251,7 +251,14 @@ const MarkdownContent = memo(function MarkdownContent({
   );
 });
 
-export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRunQuery, onLoadImage }) {
+export function RagQueryPlayground({
+  tenantId,
+  tenantConfig,
+  applicationId,
+  onRunQuery,
+  onOrchestrateQuery,
+  onLoadImage,
+}) {
   const [query, setQuery] = useState("");
   const [brand, setBrand] = useState("");
   const [series, setSeries] = useState("");
@@ -260,6 +267,7 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
   const [skillsText, setSkillsText] = useState("");
   const [topK, setTopK] = useState(5);
   const [expandLinked, setExpandLinked] = useState(true);
+  const [autoOrchestrate, setAutoOrchestrate] = useState(true);
   const [searching, setSearching] = useState(false);
   const [response, setResponse] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
@@ -274,7 +282,7 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await onRunQuery({
+      const queryPayload = {
         query: query.trim(),
         topK: Number(topK) || 5,
         expandLinkedDocuments: expandLinked,
@@ -283,7 +291,11 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
         series: series.trim() || undefined,
         model: model.trim() || undefined,
         technicalSkills: technicalSkills.length > 0 ? technicalSkills : undefined,
-      });
+      };
+      const res =
+        autoOrchestrate && onOrchestrateQuery
+          ? await onOrchestrateQuery(queryPayload)
+          : await onRunQuery(queryPayload);
       setResponse(res);
     } catch (err) {
       setErrorMsg(err.message || "RAG query failed");
@@ -388,9 +400,22 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
           Auto-expand Admin-linked documents
         </label>
 
+        <label style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+          <input
+            type="checkbox"
+            checked={autoOrchestrate}
+            onChange={(e) => setAutoOrchestrate(e.target.checked)}
+          />
+          Auto-route across all RAGs (Orchestrator)
+        </label>
+
         <div className="form-actions full-width">
           <button type="submit" className="btn-primary" disabled={searching}>
-            {searching ? "Retrieving & Generating Answer..." : "Run RAG Query"}
+            {searching
+              ? "Routing, Retrieving & Generating Answer..."
+              : autoOrchestrate
+              ? "Orchestrate & Run RAG Query"
+              : "Run RAG Query"}
           </button>
           {errorMsg && <span className="error-alert">{errorMsg}</span>}
         </div>
@@ -398,6 +423,55 @@ export function RagQueryPlayground({ tenantId, tenantConfig, applicationId, onRu
 
       {response && (
         <div className="links-drawer" style={{ marginTop: "1rem" }}>
+          {response.routing && (
+            <div
+              style={{
+                background: "#eff6ff",
+                border: "1px solid #bfdbfe",
+                borderRadius: "6px",
+                padding: "0.65rem 0.85rem",
+                marginBottom: "0.85rem",
+                fontSize: "0.88rem",
+              }}
+            >
+              <div>
+                <strong>Orchestration Router Decision:</strong>{" "}
+                <code>{response.routing.strategy_used}</code>{" "}
+                <span className="tag" style={{ marginLeft: "6px" }}>
+                  {response.routing.is_multi_rag ? "Multi-RAG Parallel Fan-Out" : "Single-RAG Route"}
+                </span>
+              </div>
+              <div style={{ marginTop: "0.3rem" }}>
+                <strong>Selected RAG Target(s):</strong>{" "}
+                {(response.routing.selected_routes || []).map((rt, i) => (
+                  <span key={`${rt.tenant_id}-${rt.application_id}`} style={{ marginRight: "0.75rem" }}>
+                    {i > 0 ? "+ " : ""}
+                    <code>
+                      {rt.tenant_id} / {rt.application_id}
+                    </code>{" "}
+                    (&rarr; <code>{rt.vector_db_collection}</code>, conf:{" "}
+                    <strong>{Math.round((rt.confidence || 0) * 100)}%</strong>
+                    {rt.reason ? ` — ${rt.reason}` : ""})
+                  </span>
+                ))}
+              </div>
+              {response.route_executions && response.route_executions.length > 0 && (
+                <div style={{ marginTop: "0.3rem", color: "#334155" }}>
+                  <strong>Executed Routes:</strong>{" "}
+                  {response.route_executions.map((ex, idx) => (
+                    <span key={`${ex.tenant_id}-${ex.application_id}-${idx}`} style={{ marginRight: "0.75rem" }}>
+                      <code>
+                        {ex.tenant_id}/{ex.application_id}
+                      </code>
+                      : {ex.grounded ? `Grounded (top=${ex.top_score}, hits=${ex.citation_count})` : "No match"}
+                      {ex.used_as_fallback ? " [Fallback]" : ""}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <h4>
             Grounded Answer ({response.grounded ? "Grounded" : "No Matching Context"})
             {response.vector_db_collection && (
